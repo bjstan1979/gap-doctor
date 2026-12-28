@@ -1,0 +1,337 @@
+mod evidence;
+mod journal;
+mod tui;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use evidence::Evidence;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use uuid::Uuid;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Inspect local Gap sessions. Run without arguments for the interactive dashboard."
+)]
+struct Cli {
+    #[command(subcommand)]
+    action: Option<Action>,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// List session IDs and paths, newest first
+    Sessions,
+    /// Inspect one or more sessions locally. Use --review for a model verdict.
+    Audit {
+        #[arg(long, conflicts_with = "last")]
+        session: Option<String>,
+        #[arg(long)]
+        last: Option<usize>,
+        #[arg(long)]
+        review: bool,
+        /// Include this question verbatim in the model request
+        #[arg(long, requires = "review")]
+        ask: Option<String>,
+    },
+    /// Show or change the review model (provider/model)
+    Model { route: Option<String> },
+    /// Query connected models via the Gap CLI
+    Models,
+    /// List saved reports or print one by ID
+    Reports { id: Option<String> },
+}
+
+#[derive(Clone)]
+struct App {
+    gap: PathBuf,
+    home: PathBuf,
+    exe: PathBuf,
+}
+fn absolute(p: PathBuf) -> Result<PathBuf> {
+    Ok(std::path::absolute(p)?)
+}
+impl App {
+    fn open() -> Result<Self> {
+        let user = dirs::home_dir().context("home unavailable")?;
+        let bin = env::current_exe()?;
+        let beside = bin.parent().context("no executable directory")?;
+        let portable = cfg!(windows);
+        let base = if portable { beside } else { user.as_path() };
+        let gap = absolute(
+            env::var_os("GAP_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| base.into())
+                .join(".gap-harness"),
+        )?;
+        let home = absolute(
+            env::var_os("GAP_DOCTOR_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| base.join(".gap-doctor")),
+        )?;
+        let name = if cfg!(windows) {
+            "gap-harness.exe"
+        } else {
+            "gap-harness"
+        };
+        let exe = match env::var_os("GAP_HARNESS_BIN") {
+            Some(path) => absolute(path.into())?,
+            None if beside.join(name).is_file() => beside.join(name),
+            None => PathBuf::from(name),
+        };
+        Ok(Self { gap, home, exe })
+    }
+    fn route(&self) -> Result<Option<String>> {
+        let path = self.home.join("model.json");
+        if path.try_exists()? {
+            return Ok(Some(serde_json::from_slice(&fs::read(path)?)?));
+        }
+        let old = self.gap.join("doctor.json");
+        if !old.try_exists()? {
+            return Ok(None);
+        }
+        let v: Value = serde_json::from_slice(&fs::read(old)?)?;
+        Ok(Some(format!(
+            "{}/{}",
+            v["provider"].as_str().context("missing provider")?,
+            v["model"].as_str().context("missing model")?
+        )))
+    }
+    fn set(&self, route: &str) -> Result<()> {
+        split(route)?;
+        fs::create_dir_all(&self.home)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.home)?;
+        serde_json::to_writer(&mut tmp, route)?;
+        tmp.persist(self.home.join("model.json"))?;
+        Ok(())
+    }
+    fn child(&self, dir: &Path) -> Command {
+        let mut c = Command::new(&self.exe);
+        c.current_dir(dir)
+            .env("GAP_HOME", dir)
+            .env("GAP_DISABLE_SUBAGENTS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, name) in [
+            ("GAP_AUTH_PATH", "auth.json"),
+            ("GAP_PROVIDERS_PATH", "providers.json"),
+        ] {
+            let p = env::var_os(key)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.gap.join(name));
+            c.env(key, p);
+        }
+        c
+    }
+    fn models(&self) -> Result<Vec<String>> {
+        let dir = tempfile::tempdir()?;
+        // --list-models returns only the selected provider. Keep available
+        // catalogs if a different endpoint is offline.
+        let mut models = Vec::new();
+        for provider in ["codebuddy", "codex", "custom"] {
+            let out = self
+                .child(dir.path())
+                .args(["-P", provider, "--list-models"])
+                .output()?;
+            if !out.status.success() {
+                continue;
+            }
+            for line in String::from_utf8(out.stdout)?.lines() {
+                if let Some((route, _)) = line.split_once('\t')
+                    && split(route).is_ok()
+                {
+                    models.push(route.to_owned());
+                }
+            }
+        }
+        models.sort();
+        models.dedup();
+        ensure!(!models.is_empty(), "no models available");
+        Ok(models)
+    }
+    fn review(&self, data: &Evidence, question: &str) -> Result<Value> {
+        let route = self.route()?.context("select a model first")?;
+        let (provider, model) = split(&route)?;
+        let dir = tempfile::tempdir()?;
+        let mut child = self
+            .child(dir.path())
+            .args([
+                "--no-tools",
+                "--json",
+                "--max-requests",
+                "1",
+                "--timeout",
+                "180",
+                "-P",
+                provider,
+                "-m",
+                model,
+                "-p",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("cannot launch gap-harness")?;
+        let prompt = format!(
+            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。只回答调查报告，不使用工具。重点问题：{question}\n{}",
+            data.packet()
+        );
+        let written = child
+            .stdin
+            .take()
+            .context("missing stdin")?
+            .write_all(prompt.as_bytes());
+        let out = child.wait_with_output()?;
+        written?;
+        let text = String::from_utf8(out.stdout)?;
+        let result: Value = serde_json::from_str(
+            text.lines()
+                .last()
+                .context("no response, check gap-harness --no-tools support")?,
+        )?;
+        ensure!(
+            out.status.success()
+                && result["status"] == "completed"
+                && result["text"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+            "review failed, check credentials and model"
+        );
+        Ok(json!({"model":route,"diagnosis":result["text"],"usage":result["usage"]}))
+    }
+    fn reports(&self) -> PathBuf {
+        self.home.join("reports")
+    }
+    fn save(&self, data: &Evidence, review: bool, question: &str) -> Result<Value> {
+        let dir = self.reports();
+        fs::create_dir_all(&dir)?;
+        let id = Uuid::now_v7().to_string();
+        let mut report = json!({"id":id,"overview":data.overview(),"timeline":data.rows});
+        let mut failure = None;
+        if review {
+            match self.review(data, question) {
+                Ok(v) => report["review"] = v,
+                Err(e) => {
+                    report["review_error"] = json!(e.to_string());
+                    failure = Some(e)
+                }
+            }
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(&mut file, &report)?;
+        file.persist_noclobber(dir.join(format!("{id}.json")))?;
+        if let Some(err) = failure {
+            return Err(err.context(format!("local report saved as {id}")));
+        }
+        Ok(report)
+    }
+    fn reports_list(&self) -> Result<Vec<String>> {
+        let dir = self.reports();
+        if !dir.try_exists()? {
+            return Ok(vec![]);
+        }
+        let mut ids = vec![];
+        for item in fs::read_dir(dir)? {
+            let f = item?;
+            if f.file_type()?.is_file()
+                && let Some(id) = f.file_name().to_str().and_then(|s| s.strip_suffix(".json"))
+                && Uuid::parse_str(id).is_ok()
+            {
+                ids.push(id.to_owned())
+            }
+        }
+        ids.sort();
+        ids.reverse();
+        Ok(ids)
+    }
+    fn report(&self, id: &str) -> Result<Value> {
+        let path = self
+            .reports()
+            .join(format!("{}.json", Uuid::parse_str(id)?));
+        ensure!(fs::symlink_metadata(&path)?.is_file(), "invalid report");
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+}
+fn split(route: &str) -> Result<(&str, &str)> {
+    let (provider, model) = route.split_once('/').context("use provider/model")?;
+    ensure!(
+        !provider.is_empty()
+            && !model.is_empty()
+            && !route.contains(char::is_whitespace)
+            && !route.contains(char::is_control),
+        "invalid route"
+    );
+    Ok(match provider {
+        "codex" | "codebuddy" | "custom" => (provider, model),
+        _ => ("custom", route),
+    })
+}
+fn load(files: &[PathBuf]) -> Result<Evidence> {
+    ensure!((1..=50).contains(&files.len()), "select 1 to 50 sessions");
+    let mut data = Evidence::default();
+    for p in files {
+        data.add(p)
+            .with_context(|| format!("cannot inspect {}", p.display()))?
+    }
+    Ok(data)
+}
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let app = App::open()?;
+    match cli.action {
+        None => tui::run(app)?,
+        Some(Action::Sessions) => {
+            for p in journal::list(&app.gap)? {
+                println!("{}", p.display())
+            }
+        }
+        Some(Action::Model { route }) => {
+            if let Some(r) = route {
+                app.set(&r)?
+            }
+            println!("{}", app.route()?.as_deref().unwrap_or("local only"))
+        }
+        Some(Action::Models) => {
+            for m in app.models()? {
+                println!("{m}")
+            }
+        }
+        Some(Action::Reports { id }) => {
+            if let Some(id) = id {
+                println!("{}", app.report(&id)?)
+            } else {
+                for id in app.reports_list()? {
+                    println!("{id}")
+                }
+            }
+        }
+        Some(Action::Audit {
+            session,
+            last,
+            review,
+            ask,
+        }) => {
+            let mut files = journal::list(&app.gap)?;
+            if let Some(id) = session {
+                files.retain(|p| p.file_stem().and_then(|n| n.to_str()) == Some(&id));
+                ensure!(files.len() == 1, "session ID missing or ambiguous")
+            } else {
+                let n = last.unwrap_or(1);
+                ensure!((1..=50).contains(&n), "--last must be 1..50");
+                files.truncate(n)
+            }
+            println!(
+                "{}",
+                app.save(&load(&files)?, review, ask.as_deref().unwrap_or(""))?
+            )
+        }
+    }
+    Ok(())
+}
