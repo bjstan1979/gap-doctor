@@ -29,6 +29,7 @@ struct View {
     items: Vec<String>,
     state: ListState,
     body: Text<'static>,
+    notice: String,
     reviews: store::Reviews,
     labels: Vec<String>,
     scroll: u16,
@@ -352,18 +353,24 @@ impl View {
         Ok(())
     }
     fn draw(&mut self, f: &mut Frame, busy: Option<&str>) {
+        let width = usize::from(f.area().width.max(1));
+        let rows = Line::raw(&self.notice).width().div_ceil(width).max(1);
         let [head, body, foot] = Layout::vertical([
-            Constraint::Length(2),
+            Constraint::Length(1 + rows.min(5) as u16),
             Constraint::Min(1),
             Constraint::Length(2),
         ])
         .areas(f.area());
         f.render_widget(
-            Paragraph::new(Line::from(vec![
-                " GAP DOCTOR  ".cyan().bold(),
-                clean(&self.model).gray(),
-                busy.unwrap_or("   ·   Local").yellow(),
-            ])),
+            Paragraph::new(vec![
+                Line::from(vec![
+                    " GAP DOCTOR  ".cyan().bold(),
+                    clean(&self.model).gray(),
+                    busy.unwrap_or("   ·   Local").yellow(),
+                ]),
+                Line::raw(&self.notice).green().bold(),
+            ])
+            .wrap(Wrap { trim: false }),
             head,
         );
         let [left, right] =
@@ -432,6 +439,7 @@ pub fn run(app: App) -> Result<()> {
         items: vec![],
         state: ListState::default(),
         body: Text::default(),
+        notice: String::new(),
         reviews: Default::default(),
         labels: vec![],
         scroll: 0,
@@ -457,6 +465,16 @@ pub fn run(app: App) -> Result<()> {
                         .iter()
                         .map(|p| session_label(p, view.reviews.contains_key(&store::key(p))))
                         .collect();
+                    let kind = if v["review"].is_object() {
+                        "模型审核"
+                    } else {
+                        "本地报告"
+                    };
+                    view.notice = clean(&format!(
+                        " ✓ {kind}已保存 · 按 h 查看历史报告 · {}",
+                        app.db_path().display()
+                    ))
+                    .replace('\n', " ");
                     view.body = document(&v, false)
                 }
                 Err(e) => view.body = clean(&format!("{e:#}")).into(),
@@ -479,6 +497,9 @@ pub fn run(app: App) -> Result<()> {
         }
         if busy.is_some() {
             continue;
+        }
+        if !matches!(key.code, K::PageDown | K::PageUp) {
+            view.notice.clear();
         }
         let i = view.state.selected().unwrap_or(0);
         let res = (|| -> Result<()> {
@@ -518,7 +539,7 @@ pub fn run(app: App) -> Result<()> {
                     busy = Some(if review {
                         "   Reviewing…"
                     } else {
-                        "   Saving…"
+                        "   正在保存…"
                     });
                     std::thread::spawn(move || {
                         let _ = tx.send(

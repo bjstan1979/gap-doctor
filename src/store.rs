@@ -18,9 +18,12 @@ pub fn key(path: &Path) -> Vec<u8> {
 }
 
 impl App {
+    pub fn db_path(&self) -> PathBuf {
+        self.home.join("doctor.sqlite3")
+    }
     pub fn db(&self) -> Result<Connection> {
         fs::create_dir_all(&self.home)?;
-        let path = self.home.join("doctor.sqlite3");
+        let path = self.db_path();
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
