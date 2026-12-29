@@ -33,6 +33,7 @@ pub enum ChatMessage {
     },
     Tool {
         tool_call_id: String,
+        process: Option<Value>,
         tool_name: String,
         content: String,
         #[serde(default)]

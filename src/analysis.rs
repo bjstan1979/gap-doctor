@@ -234,7 +234,7 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
             P::Message {
                 message: M::User { content },
             } => {
-                if row["type"] == "background_notice" {
+                if content.starts_with(signals::NOTICE) || row["type"] == "background_notice" {
                     continue;
                 }
                 request = Some((i, content.as_str()));
@@ -341,7 +341,7 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
                     {
                         effects.push(json!({"code":"same_args_across_recovery","from":p,"to":id}));
                     }
-                    if !failed || row["symptom"] == "edit_applied_verify_failed" {
+                    if !failed || row["signals"]["applied"] == true {
                         written.insert(key, id);
                     }
                 }
@@ -476,6 +476,7 @@ pub fn summary(i: usize, a: &Value) -> String {
             c["view_errors"]
         );
     }
+    text += &outcomes::summary(&a["outcomes"]);
     text += &delivery::summary(&a["delivery"]);
     if let Some(events) = a["signals"].as_array().filter(|v| !v.is_empty()) {
         text += "后续验证（仅为证据，不代表验收通过）\n";

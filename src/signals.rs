@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::HashMap;
 
-const NOTICE: &str = "[Background task update] Session events, not a new user request. Tail output included below (use bg_task status only if full output is needed).";
+pub const NOTICE: &str = "[Background task update] Session events, not a new user request. Tail output included below (use bg_task status only if full output is needed).";
 pub fn notice(content: &str, jobs: &HashMap<String, usize>) -> Option<Value> {
     let mut lines = content.lines();
     if lines.next() != Some(NOTICE) {
@@ -13,6 +13,21 @@ pub fn notice(content: &str, jobs: &HashMap<String, usize>) -> Option<Value> {
     for line in lines.filter(|l| !l.starts_with(' ')).take(32) {
         let Some((header, _)) = line.split_once(" · ") else {
             continue;
+        };
+        // The process annotation is untrusted JSON. Validate its shape and
+        // agreement with the legacy fields, never copy it into the report.
+        let (header, process) = match header.split_once(" [process ") {
+            Some((prefix, raw)) => {
+                let Some(p) = raw
+                    .strip_suffix(']')
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(Value::is_object)
+                else {
+                    continue;
+                };
+                (prefix, Some(p))
+            }
+            None => (header, None),
         };
         let mut fields = header.split_ascii_whitespace();
         let Some(job) = fields.next().and_then(|s| jobs.get(s)) else {
@@ -34,6 +49,16 @@ pub fn notice(content: &str, jobs: &HashMap<String, usize>) -> Option<Value> {
         let n = num.parse::<i32>().ok();
         if n.is_none() && num != "null" {
             continue;
+        }
+        if let Some(p) = process {
+            let key = if kind == "signal" {
+                "signal"
+            } else {
+                "exit_code"
+            };
+            if p.get(key).is_some_and(|v| *v != json!(n)) {
+                continue;
+            }
         }
         failed |= kind == "signal"
             || n.is_some_and(|n| n != 0)
@@ -73,7 +98,7 @@ impl Tracker {
             return;
         }
         let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
-        let failed = r["error"] == true;
+        let failed = r["error"] == true || r["exit"].as_i64().is_some_and(|c| c != 0);
         let mut output = text;
         let mut cmd = args[if edit { "verify" } else { "command" }]
             .as_str()
@@ -116,14 +141,31 @@ impl Tracker {
             if !text.starts_with("Edits applied. Verification ") {
                 return;
             }
-            for marker in ["\nApplied ", "\n=== "] {
-                output = output.split_once(marker).map_or(output, |p| p.0);
+            // Current harness headers give the byte length before the diff.
+            if let Some((header, body)) = text.split_once('\n')
+                && let Some(size) = header
+                    .strip_suffix(" bytes)")
+                    .and_then(|h| h.rsplit_once('('))
+                    .and_then(|(_, n)| n.parse::<usize>().ok())
+                && let Some((verify, rest)) = body.split_at_checked(size)
+                && (rest.is_empty() || rest.starts_with('\n'))
+            {
+                output = verify;
+            } else {
+                for marker in ["\nApplied ", "\n=== "] {
+                    output = output.split_once(marker).map_or(output, |p| p.0);
+                }
             }
+            r["signals"]["applied"] = json!(true);
             r["signals"]["verification"] =
                 json!(if text.starts_with("Edits applied. Verification exit 0") {
                     "exit_zero"
+                } else if text.starts_with("Edits applied. Verification failed") {
+                    "failed"
+                } else if r["exit"].as_i64().is_some_and(|c| c != 0) {
+                    "exit_nonzero"
                 } else {
-                    "failed_or_unknown"
+                    "unknown"
                 });
         }
         let cmd = cmd.as_deref().unwrap_or_default();
@@ -134,35 +176,10 @@ impl Tracker {
             .trim_end_matches(" 2>&1")
             .trim();
         let pipeline = cmd.contains(" | ");
-        let mut passed = 0u64;
-        for line in output.lines() {
-            if let Some(n) = line
-                .strip_prefix("test result: ok. ")
-                .and_then(|s| s.split_once(" passed; 0 failed"))
-                .and_then(|(n, _)| n.parse::<u32>().ok())
-            {
-                passed += u64::from(n)
-            }
-            if line.trim_start().starts_with("Finished `release` profile") {
-                r["signals"]["release_finished"] = json!(true)
-            }
-            if cmd.contains("git commit")
-                && line.starts_with('[')
-                && line.contains("] ")
-                && line
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|s| s.strip_suffix(']'))
-                    .is_some_and(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
-                r["signals"]["commit_output"] = json!(true)
-            }
-            if cmd.contains("git push") && line.contains("..") && line.contains(" -> ") {
-                r["signals"]["push_output"] = json!(true)
-            }
-        }
-        if passed > 0 {
-            r["signals"]["test_passes"] = json!(passed)
+        inspect_output(cmd, output, r);
+        let cwd = args["cwd"].as_str().unwrap_or(".");
+        if !cmd.is_empty() {
+            r["check_group"] = json!(suites.command(cmd, cwd));
         }
         if failed
             && output.contains("✓ 已导出 Markdown")
@@ -172,7 +189,7 @@ impl Tracker {
         {
             r["symptom"] = json!("export_check_failed")
         }
-        let test_failure = suites.inspect(cmd, args["cwd"].as_str().unwrap_or("."), output, r);
+        let test_failure = suites.inspect(cmd, cwd, output, r);
         let failure = if test_failure
             || output
                 .lines()
@@ -207,6 +224,104 @@ impl Tracker {
                 if !target.is_empty() {
                     self.conflicts.insert(target.to_owned(), id);
                 }
+            }
+        }
+    }
+}
+
+fn inspect_output(cmd: &str, output: &str, r: &mut Value) {
+    let mut passed = 0u64;
+    for line in output.lines() {
+        if let Some(n) = line
+            .strip_prefix("test result: ok. ")
+            .and_then(|s| s.split_once(" passed; 0 failed"))
+            .and_then(|(n, _)| n.parse::<u32>().ok())
+        {
+            passed += u64::from(n)
+        }
+        if line.trim_start().starts_with("Finished `release` profile") {
+            r["signals"]["release_finished"] = json!(true)
+        }
+        if cmd.contains("git commit")
+            && line.starts_with('[')
+            && line.contains("] ")
+            && line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            r["signals"]["commit_output"] = json!(true)
+        }
+        if cmd.contains("git push") && line.contains("..") && line.contains(" -> ") {
+            r["signals"]["push_output"] = json!(true)
+        }
+    }
+    if passed > 0 {
+        r["signals"]["test_passes"] = json!(passed)
+    }
+
+    if cmd.contains("session_tui.py") {
+        let count = output.lines().filter(|l| l.starts_with("PASS ")).count();
+        if count > 0 {
+            r["signals"]["tui_pass_markers"] = json!(count);
+            if cmd.split_whitespace().any(|arg| {
+                arg.starts_with("GAP_TEST_EXE=") && arg.contains("target/release/gap-harness")
+            }) {
+                r["signals"]["release_exe_selected"] = json!(true);
+            }
+        }
+    }
+}
+
+pub fn terminal(state: &str) -> bool {
+    matches!(
+        state,
+        "completed" | "exited" | "succeeded" | "failed" | "cancelled" | "interrupted" | "timed_out"
+    )
+}
+
+// Only terminal tails are sampled. Multiple calls can return the same job log.
+pub fn job_output(j: &Value, job: usize, suites: &mut test_runs::Suites, row: &mut Value) {
+    let cmd = j["command"].as_str().unwrap_or("");
+    let cwd = j["cwd"].as_str().unwrap_or(".");
+    let text = j["tail"].as_str().unwrap_or("");
+    let mut event = json!({});
+    inspect_output(cmd, text, &mut event);
+    if suites.inspect(cmd, cwd, text, &mut event) {
+        event["signals"]["failure"] = json!("test_failed");
+        if j["exit_code"] == 0 {
+            row["symptom"] = json!("verification_conflict");
+        }
+    }
+    if let Some(runs) = event
+        .pointer_mut("/signals/test_runs")
+        .and_then(Value::as_array_mut)
+    {
+        for run in runs {
+            run["job"] = json!(job);
+        }
+    }
+    if let Some(fields) = event["signals"].as_object() {
+        for (key, value) in fields {
+            if key == "test_runs" {
+                let dest = row["signals"]["test_runs"].take();
+                let mut runs = dest.as_array().cloned().unwrap_or_default();
+                runs.extend(value.as_array().into_iter().flatten().cloned());
+                if runs.len() > 32 {
+                    runs.truncate(32);
+                    row["signals"]["runs_truncated"] = json!(true);
+                }
+                row["signals"][key] = json!(runs);
+            } else if value.is_u64() {
+                row["signals"][key] = json!(
+                    row["signals"][key]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .saturating_add(value.as_u64().unwrap())
+                );
+            } else {
+                row["signals"][key] = value.clone();
             }
         }
     }

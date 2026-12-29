@@ -24,6 +24,8 @@ pub fn classify(tool: &str, text: &str) -> Option<&'static str> {
     }
     Some(if text.starts_with("Edits applied. Verification failed") {
         "edit_applied_verify_failed"
+    } else if text.starts_with("Edits applied. Verification ") {
+        "edit_applied_verify_unknown"
     } else if text.starts_with("Error: duplicate path in edit.files:") {
         "edit_duplicate_path"
     } else if text.starts_with("[edit draft ") || text.starts_with("Error:") {
@@ -145,6 +147,11 @@ fn advice(code: &str) -> (&'static str, &'static str) {
             "check",
             "已跳过未提交尾部。写入结束后重新读取，不要直接修改日志。",
         ),
+        "edit_applied_verify_nonzero" => (
+            "check",
+            "编辑已写入，验证命令非零退出。核对失败阶段，避免重复应用补丁。",
+        ),
+        "edit_applied_verify_unknown" => ("check", "编辑已写入，验证结果无法确认。检查进程状态。"),
         "edit_applied_verify_failed" => (
             "check",
             "编辑已生效，失败的是验证。检查差异并单独重跑验证。",

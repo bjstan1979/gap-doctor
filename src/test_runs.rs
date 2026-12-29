@@ -161,8 +161,18 @@ fn parse(cmd: &str, text: &str) -> (Vec<Value>, bool, bool) {
 
 // Only opaque session-local command aliases enter reports. Ignore output filters.
 #[derive(Default)]
-pub struct Suites(HashMap<(String, String), usize>);
+pub struct Suites {
+    tests: HashMap<(String, String), usize>,
+    commands: HashMap<(String, String), usize>,
+}
 impl Suites {
+    pub fn command(&mut self, cmd: &str, cwd: &str) -> usize {
+        let next = self.commands.len() + 1;
+        *self
+            .commands
+            .entry((cwd.to_owned(), cmd.trim().to_owned()))
+            .or_insert(next)
+    }
     pub fn inspect(&mut self, cmd: &str, cwd: &str, text: &str, r: &mut Value) -> bool {
         let (mut runs, bad, truncated) = parse(cmd, text);
         if runs.is_empty() {
@@ -196,6 +206,15 @@ impl Suites {
                 .trim()
                 .trim_end_matches("2>&1")
                 .trim();
+            // Cargo quiet mode only changes reporting, not the test selector.
+            let target = if target.starts_with("cargo test ") && !target.contains(" -- ") {
+                target
+                    .strip_suffix(" -q")
+                    .or_else(|| target.strip_suffix(" --quiet"))
+                    .unwrap_or(target)
+            } else {
+                target
+            };
             let dir = cmd
                 .split("&&")
                 .next()
@@ -203,9 +222,9 @@ impl Suites {
                 .trim()
                 .strip_prefix("cd ")
                 .unwrap_or("");
-            let next = self.0.len() + 1;
+            let next = self.tests.len() + 1;
             let group = self
-                .0
+                .tests
                 .entry((format!("{cwd}\n{dir}"), target.into()))
                 .or_insert(next);
             runs[0]["command_group"] = json!(group);

@@ -40,6 +40,7 @@ impl Evidence {
         let mut calls = HashMap::new();
         let mut args = Aliases::default();
         let mut jobs = HashMap::<String, usize>::new();
+        let mut sampled = std::collections::HashSet::new();
         let mut tracker = signals::Tracker::default();
         let mut chain = closure::Chain::default();
         let mut suites = test_runs::Suites::default();
@@ -156,6 +157,7 @@ impl Evidence {
                         ChatMessage::Tool {
                             tool_call_id,
                             tool_name,
+                            process,
                             content,
                             is_error,
                             ..
@@ -166,6 +168,9 @@ impl Evidence {
                     *counts.entry(tool).or_insert(0usize) += 1;
                     let mut r =
                         json!({"type":"tool","tool":tool,"error":is_error,"bytes":content.len()});
+                    if let Some(exit) = process.as_ref().and_then(|v| v["exit_code"].as_i64()) {
+                        r["exit"] = json!(exit);
+                    }
                     if let Some((group, size, origin, c)) = calls.remove(tool_call_id.as_str()) {
                         tracker.inspect(
                             c,
@@ -192,7 +197,13 @@ impl Evidence {
                         r["symptom"] = json!("shell_launch");
                     }
                     if *is_error && let Some(code) = diagnosis::classify(tool, content) {
-                        r["symptom"] = json!(code);
+                        r["symptom"] = json!(if code == "edit_applied_verify_unknown"
+                            && r["exit"].as_i64().is_some_and(|v| v != 0)
+                        {
+                            "edit_applied_verify_nonzero"
+                        } else {
+                            code
+                        });
                     }
                     if tool == "bg_task"
                         && content.len() <= 256 * 1024
@@ -236,7 +247,17 @@ impl Evidence {
                             if worker {
                                 r["symptom"] = json!("background_worker_error");
                             }
-                            states.push(json!({"job":job,"state":state,"worker_error":worker,"conflicting_warning":worker && state=="draining" && j["warning"].as_str().is_some_and(|s|s.starts_with("This process ends with the current turn")),"exit":j["exit_code"].as_i64()}));
+                            if signals::terminal(state)
+                                && j["tail"].as_str().is_some_and(|s| !s.is_empty())
+                                && sampled.insert(job)
+                            {
+                                signals::job_output(j, job, &mut suites, &mut r);
+                            }
+                            let check_group = j["command"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(|cmd| suites.command(cmd, j["cwd"].as_str().unwrap_or(".")));
+                            states.push(json!({"job":job,"state":state,"check_group":check_group,"signal":j["signal"].as_i64(),"worker_error":worker,"conflicting_warning":worker && state=="draining" && j["warning"].as_str().is_some_and(|s|s.starts_with("This process ends with the current turn")),"exit":j["exit_code"].as_i64()}));
                         }
                         r["jobs"] = json!(states);
                     }
@@ -297,6 +318,10 @@ impl Evidence {
                 .count()
         );
         let mut analysis = analysis::analyze(&entries, rows, parse_us)?;
+        let outcomes = outcomes::collect(rows, &entries, &analysis["steps"], &session);
+        session["unfinished_jobs"] = outcomes["unfinished_jobs"].clone();
+        session["outcomes"] = outcomes.clone();
+        analysis["outcomes"] = outcomes;
         let metrics = delivery::summarize(rows, &entries, &session["status"]);
         analysis["delivery"] = metrics.clone();
         session["delivery"] = metrics;

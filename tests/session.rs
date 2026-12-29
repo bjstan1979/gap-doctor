@@ -363,6 +363,66 @@ fn replay_verification_conflict_and_draft_recheck() {
     assert_eq!(report["overview"]["sessions"][0]["errors"], 3);
 }
 #[test]
+fn recovery_and_feedback_are_redacted() {
+    let user = |s: &str| json!({"type":"message","message":{"role":"user","content":s}});
+    let mut rows = vec![user("SECRET"), user("SECRET 看得眼睛不舒服")];
+    for i in 1..=2 {
+        let id = i.to_string();
+        let mut t = ok(&id, "bg_task");
+        t["message"]["content"]=json!(json!({"id":format!("12345678-1234-1234-1234-123456789ab{i}"),"command":"cargo test SECRET -q","status":"failed","exit_code":101,"tail":format!("test result: FAILED. 83 passed; {} failed; 0 ignored",3-i)}).to_string());
+        rows.extend([call(&id), t]);
+    }
+    let mut c = call("pass");
+    c["message"]["tool_calls"][0]["arguments"]=json!(json!({"command":"cargo test SECRET && GAP_TEST_EXE=target/release/gap-harness python session_tui.py"}).to_string());
+    let mut t = ok("pass", "bash");
+    t["message"]["content"] = json!("test result: ok. 86 passed; 0 failed; 0 ignored\nPASS SECRET");
+    rows.extend([c, t, user("继续"), call("pending")]);
+    let a = audit(rows);
+    let o = &a["outcomes"];
+    assert_eq!(o["pending"], 1);
+    assert_eq!(o["unfinished_jobs"], 0);
+    assert_eq!(o["release_tui"][0]["pass_markers"], 1);
+    assert_eq!(o["feedback"][1]["kind"], "defect");
+    assert_eq!(o["feedback"][2]["kind"], "continue");
+    assert_eq!(o["recovered"], 1);
+    let chain = &o["chains"][0];
+    assert_eq!(chain["steps"], 2);
+    assert!(chain["tokens"].is_null());
+    assert_eq!(chain["events"][0]["failed"], 2);
+    assert_eq!(chain["events"][1]["failed"], 1);
+    assert_eq!(chain["events"][2]["basis"], "same_suite");
+}
+#[test]
+fn process_notice_and_edit_recovery_cost() {
+    let uuid = "12345678-1234-1234-1234-123456789abc";
+    let mut rows = vec![
+        state("1", "running", 0),
+        call("a"),
+        json!({"type":"message","message":{"role":"tool","tool_name":"bg_task","tool_call_id":"a","content":json!({"id":uuid,"status":"running"}).to_string()}}),
+        json!({"type":"message","message":{"role":"user","content":format!("[Background task update] Session events, not a new user request. Tail output included below (use bg_task status only if full output is needed).\n{uuid} cancelled signal=15 [process {{\"signal\":15}}] · SECRET")}}),
+    ];
+    for (id, code, header) in [("b", 1, "unknown"), ("c", 0, "exit 0")] {
+        let mut c = call(id);
+        c["message"]["tool_calls"][0]["arguments"] = json!(json!({"verify":"SECRET"}).to_string());
+        let mut t = error(
+            id,
+            &format!("Edits applied. Verification {header} (0 bytes)\n"),
+        );
+        t["message"]["process"] = json!({"exit_code":code});
+        t["message"]["is_error"] = json!(code != 0);
+        rows.extend([c, t]);
+    }
+    let mut end = state("1", "completed", 8);
+    end["telemetry"] = json!({"parent_requests":3,"cache_trace":vec![json!({"actor":"root","success":true,"input":10,"output":4});3]});
+    rows.push(end);
+    let a = audit(rows);
+    let o = &a["outcomes"];
+    assert_eq!(o["unfinished_jobs"], 0);
+    assert_eq!(o["feedback_count"], 0);
+    assert_eq!(o["chains"][0]["tokens"], 14);
+    assert_eq!(o["chains"][0]["events"][1]["basis"], "same_command");
+}
+#[test]
 fn replay_background_notices() {
     let uuid = "12345678-1234-1234-1234-123456789abc";
     let note = |id: &str| json!({"type":"message","message":{"role":"user","content":format!("[Background task update] Session events, not a new user request. Tail output included below (use bg_task status only if full output is needed).\n{id} completed exit=0 · SECRET\n  | {id} failed exit=1 · SECRET")}});

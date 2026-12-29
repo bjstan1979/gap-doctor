@@ -8,6 +8,7 @@ mod incremental;
 mod journal;
 mod markdown;
 mod monitor;
+mod outcomes;
 mod signals;
 mod store;
 mod test_runs;

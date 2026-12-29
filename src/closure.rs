@@ -152,7 +152,7 @@ impl Chain {
     }
     pub fn observe(&mut self, r: &mut Value, id: usize) {
         if matches!(r["tool"].as_str(), Some("edit" | "write"))
-            && (r["error"] == false || r["symptom"] == "edit_applied_verify_failed")
+            && (r["error"] == false || r["signals"]["applied"] == true)
         {
             self.writes += 1;
         }
