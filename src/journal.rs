@@ -13,12 +13,18 @@ pub enum RunStatus {
 }
 #[derive(Deserialize)]
 pub struct Call {
+    #[serde(default)]
+    pub name: String,
     pub id: String,
     pub arguments: String,
 }
 #[derive(Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum ChatMessage {
+    User {
+        #[serde(default)]
+        content: String,
+    },
     Assistant {
         #[serde(default)]
         content: String,
@@ -39,6 +45,7 @@ pub enum ChatMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionPayload {
     Run {
+        turn_id: Option<String>,
         status: RunStatus,
         model: String,
         provider: String,
@@ -47,7 +54,13 @@ pub enum SessionPayload {
     Message {
         message: ChatMessage,
     },
-    Compaction {},
+    TurnBudget {
+        budget: Value,
+    },
+    Compaction {
+        summary: Option<String>,
+        kept_from_index: Option<usize>,
+    },
     AutoVerify {
         is_error: bool,
     },
@@ -62,6 +75,9 @@ struct Batch {
 }
 #[derive(Deserialize)]
 pub struct Entry {
+    pub timestamp: Option<String>,
+    #[serde(skip)]
+    pub end_offset: usize,
     id: String,
     _batch: Option<Batch>,
     #[serde(flatten)]
@@ -80,11 +96,13 @@ pub fn read(path: &Path) -> Result<(Vec<Entry>, bool)> {
     let mut entries = Vec::new();
     let mut pending = None;
     let mut torn = false;
+    let mut offset = 0;
     for line in bytes.split_inclusive(|b| *b == b'\n') {
+        offset += line.len();
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let e: Entry = match serde_json::from_slice(line) {
+        let mut e: Entry = match serde_json::from_slice(line) {
             Ok(e) => e,
             Err(_)
                 if !line.ends_with(b"\n")
@@ -96,6 +114,7 @@ pub fn read(path: &Path) -> Result<(Vec<Entry>, bool)> {
             }
             Err(err) => return Err(err.into()),
         };
+        e.end_offset = offset;
         ensure!(ids.insert(e.id.clone()), "duplicate row");
         if let Some(m) = &e._batch {
             let (first, count, base) = *pending.get_or_insert((m.first, m.count, entries.len()));

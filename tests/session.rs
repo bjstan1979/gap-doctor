@@ -26,6 +26,182 @@ fn fixture(rows: Vec<Value>) -> tempfile::TempDir {
     fs::write(p.join("t.jsonl"), raw).unwrap();
     dir
 }
+fn audit(rows: Vec<Value>) -> Value {
+    let d = fixture(rows);
+    let raw = run(d.path(), &["audit"], true);
+    assert!(!raw.contains("SECRET"));
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    v["analysis"][0].clone()
+}
+fn state(id: &str, s: &str, sec: u8) -> Value {
+    json!({"timestamp":format!("2026-01-01T00:00:{sec:02}Z"),"type":"run","model":"SECRET","provider":"SECRET","status":s,"turn_id":id})
+}
+fn ok(id: &str, tool: &str) -> Value {
+    json!({"type":"message","message":{"role":"tool","tool_call_id":id,"tool_name":tool,"content":"SECRET"}})
+}
+fn budget(n: u64, cap: u64) -> Value {
+    json!({"type":"turn_budget","budget":{"requests":n,"max_requests":cap,"calls":n,"max_calls":0,"deadline":0,"final_only":n==3}})
+}
+#[test]
+fn recovery_budget_and_effects() {
+    let mut after = call("b");
+    after["timestamp"] = json!("2026-01-01T00:00:09Z");
+    let a = audit(vec![
+        state("a", "running", 0),
+        budget(3, 3),
+        call("a"),
+        ok("a", "edit"),
+        state("a", "interrupted", 2),
+        state("a", "running", 5),
+        budget(1, 0),
+        after,
+        ok("b", "edit"),
+        state("a", "completed", 10),
+        state("b", "running", 11),
+        budget(0, 0),
+    ]);
+    let r = &a["recoveries"][0];
+    assert_eq!(r["same_turn"], true);
+    assert_eq!(r["gap_ms"], 3000);
+    assert_eq!(r["first_assistant_ms"], 4000);
+    assert_eq!(a["budget_alerts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        a["budget_alerts"][0]["flags"],
+        json!([
+            "requests_decreased",
+            "calls_decreased",
+            "request_cap_relaxed",
+            "final_only_reset"
+        ])
+    );
+    assert_eq!(a["effect_alerts"][0]["code"], "same_args_across_recovery");
+}
+#[test]
+fn new_turn_is_not_resume_and_unknown_is_not_failure() {
+    let a = audit(vec![
+        state("x", "running", 1),
+        budget(2, 2),
+        call("x"),
+        error("x", "Interrupted: outcome unknown. SECRET"),
+        state("x", "interrupted", 2),
+        state("y", "running", 4),
+        budget(0, 0),
+        call("y"),
+        ok("y", "edit"),
+        budget(3, 2),
+    ]);
+    assert_eq!(a["recoveries"][0]["same_turn"], false);
+    assert_eq!(a["effect_alerts"][0]["code"], "repeat_after_unknown");
+    assert_eq!(
+        a["budget_alerts"],
+        json!([{"sequence":10,"flags":["requests_over_cap"]}])
+    );
+    assert_eq!(a["repeats"], json!([]));
+}
+#[test]
+fn compaction_decisions_and_window() {
+    let a = audit(vec![
+        json!({"type":"message","message":{"role":"user","content":"SECRET"}}),
+        call("a"),
+        ok("a", "read"),
+        json!({"type":"compaction","kept_from_index":2,"summary":"SECRET\n## Key Decisions\n- db=A\n- db=B\n- flag=true"}),
+        call("b"),
+        ok("b", "read"),
+        json!({"type":"compaction","kept_from_index":6,"summary":"## Key Decisions\n- db=C"}),
+    ]);
+    let c = &a["compactions"][0];
+    assert_eq!(c["unsafe_boundary"], true);
+    assert_eq!(c["decision_conflicts"], 1);
+    assert_eq!(c["last_evicted_request_verbatim"], true);
+    assert_eq!(c["rereads"], json!([[2, 5]]));
+    assert_eq!(a["compactions"][1]["missing_decisions"], 1);
+    assert_eq!(a["compactions"][1]["changed_decisions"], 1);
+}
+#[test]
+fn parallel_retry_charges_step_once() {
+    let batch = |n| json!({"type":"message","message":{"role":"assistant","tool_calls":[{"id":format!("a{n}"),"arguments":"A"},{"id":format!("b{n}"),"arguments":"B"}]}});
+    let span = json!({"actor":"root","success":true,"input":99,"output":8,"elapsed_ms":10});
+    let mut end = state("a", "completed", 2);
+    end["telemetry"] = json!({"cache_trace":[span,span]});
+    let a = audit(vec![
+        batch(1),
+        error("a1", "SECRET"),
+        error("b1", "SECRET"),
+        batch(2),
+        ok("a2", "edit"),
+        ok("b2", "edit"),
+        json!({"type":"auto_verify","is_error":false}),
+        end,
+    ]);
+    assert_eq!(a["steps"][1]["results"], json!([5, 6]));
+    assert_eq!(a["steps"][1]["verification"], json!([7]));
+    assert_eq!(a["repeat_cost"]["input"], 99);
+    assert_eq!(a["corrections"].as_array().unwrap().len(), 2);
+}
+#[test]
+fn draft_and_unaligned_usage() {
+    let mut retry = call("b");
+    retry["message"]["tool_calls"][0] =
+        json!({"id":"b","name":"edit","arguments":"{\"retry\":\"SECRET\"}"});
+    let mut end = state("a", "completed", 2);
+    end["telemetry"] = json!({"cache_trace":[{"actor":"root","success":true,"input":1}]});
+    let a = audit(vec![
+        call("a"),
+        error("a", "[edit draft SECRET] Nothing written."),
+        retry,
+        ok("b", "edit"),
+        end,
+    ]);
+    assert_eq!(a["corrections"][0]["link"], "draft_retry");
+    assert!(a["repeat_cost"]["input"].is_null());
+    assert_eq!(a["attributed"], 0);
+}
+#[test]
+fn growth_and_long_history() {
+    let a = audit(
+        (0..5000)
+            .map(|_| json!({"type":"message","message":{"role":"assistant","content":"SECRET"}}))
+            .collect(),
+    );
+    let r = &a["resources"];
+    assert_eq!(r["records"], 5000);
+    assert_eq!(r["growth"].as_array().unwrap().len(), 50);
+    assert_eq!(r["growth"][49]["bytes"], r["committed_bytes"]);
+    assert!(r["growth"][0]["elapsed_ms"].is_null());
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn monitor_live_process() {
+    let d = fixture(vec![call("x")]);
+    let pid = std::process::id().to_string();
+    let out = run(
+        d.path(),
+        &[
+            "monitor",
+            "--pid",
+            &pid,
+            "--session",
+            "t",
+            "--samples",
+            "2",
+            "--interval-ms",
+            "50",
+        ],
+        true,
+    );
+    let rows: Vec<Value> = out
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0]["rss_kib"].as_u64().unwrap() > 0);
+    assert_eq!(rows[2]["journal_delta_bytes"], 0);
+    run(
+        d.path(),
+        &["monitor", "--pid", &pid, "--session", "t", "--samples", "0"],
+        false,
+    );
+}
 fn call(id: &str) -> Value {
     json!({"type":"message","message":{"role":"assistant","tool_calls":[{"id":id,"arguments":"SECRET"}]}})
 }

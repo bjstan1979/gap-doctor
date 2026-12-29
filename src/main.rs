@@ -1,6 +1,8 @@
+mod analysis;
 mod diagnosis;
 mod evidence;
 mod journal;
+mod monitor;
 mod tui;
 
 use anyhow::{Context, Result, ensure};
@@ -27,6 +29,17 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Sample a live Linux process and session file, printing NDJSON
+    Monitor {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        session: String,
+        #[arg(long, default_value_t = 60)]
+        samples: u32,
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+    },
     /// List session IDs and paths, newest first
     Sessions,
     /// Inspect one or more sessions locally. Use --review for a model verdict.
@@ -223,7 +236,7 @@ impl App {
         let dir = self.reports();
         fs::create_dir_all(&dir)?;
         let id = Uuid::now_v7().to_string();
-        let mut report = json!({"schema":2,"id":id,"overview":data.overview(),"timeline":data.rows,"diagnosis":diagnosis::findings(data)});
+        let mut report = json!({"schema":2,"analysis":data.analyses,"id":id,"overview":data.overview(),"timeline":data.rows,"diagnosis":diagnosis::findings(data)});
         let mut failure = None;
         if review {
             match self.review(data, question) {
@@ -297,6 +310,12 @@ fn main() -> Result<()> {
     let app = App::open()?;
     match cli.action {
         None => tui::run(app)?,
+        Some(Action::Monitor {
+            pid,
+            session,
+            samples,
+            interval_ms,
+        }) => monitor::run(&app, pid, &session, samples, interval_ms)?,
         Some(Action::Sessions) => {
             for p in journal::list(&app.gap)? {
                 println!("{}", p.display())

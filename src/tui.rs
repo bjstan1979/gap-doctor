@@ -98,6 +98,9 @@ pub fn describe(v: &Value, timeline: bool) -> String {
             }
         }
     }
+    for (i, a) in v["analysis"].as_array().into_iter().flatten().enumerate() {
+        text += &analysis::summary(i + 1, a);
+    }
     if let Some(findings) = v["diagnosis"].as_array() {
         text += "\n本地诊断 · 仅反映日志，不代表任务验收\n";
         if findings.is_empty() {
@@ -164,7 +167,7 @@ impl View {
         let result = match self.page {
             Page::Sessions => load(&self.files[i..=i]).map(|d| {
                 describe(
-                    &json!({"overview":d.overview(),"diagnosis":diagnosis::findings(&d)}),
+                    &json!({"overview":d.overview(),"analysis":d.analyses,"diagnosis":diagnosis::findings(&d)}),
                     false,
                 )
             }),

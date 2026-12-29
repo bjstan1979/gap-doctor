@@ -23,6 +23,7 @@ impl<'a> Aliases<'a> {
 #[derive(Default)]
 pub(super) struct Evidence {
     pub sessions: Vec<Value>,
+    pub analyses: Vec<Value>,
     pub rows: Vec<Value>,
     pub groups: BTreeMap<String, Vec<usize>>,
     models: Vec<String>,
@@ -30,7 +31,9 @@ pub(super) struct Evidence {
 
 impl Evidence {
     pub fn add(&mut self, path: &Path) -> Result<()> {
+        let started = std::time::Instant::now();
         let (entries, torn) = journal::read(path)?;
+        let parse_us = started.elapsed().as_micros();
         let sid = self.sessions.len() + 1;
         let mut calls = HashMap::new();
         let mut args = Aliases::default();
@@ -268,6 +271,8 @@ impl Evidence {
                 .filter(|r| r["tool"] == "edit" && r["error"] == true)
                 .count()
         );
+        self.analyses
+            .push(analysis::analyze(&entries, rows, parse_us)?);
         self.sessions.push(session);
         Ok(())
     }

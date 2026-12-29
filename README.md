@@ -52,7 +52,21 @@ gap-doctor compare BASE_UUID NEW_UUID    # 两份新版单会话报告，后者�
 
 requests、input、output 等取终态遥测总量（可含子代理，缺轮次字段为 null），observed_tools 按日志结果计数，含中断占位。trace 仅统计 root 的非 summary 追踪记录，不等于 HTTP 请求数；P95 使用 elapsed_ms 最近秩。reported_pct 为有效样本缓存总量 / 对应输入总量，显式 0 有效，缺报和越界不纳入。前缀稳定要求可比消息数一致且 changes 为空，不能据此判断上游路由。比较时请核对状态、样本覆盖及任务是否一致。
 
-此版本不监控正在执行的进程、不自动审核、不应用源码补丁。
+## 执行分析与资源采样
+
+`gap-doctor audit --summary` 或 TUI 预览展示摘要；完整报告的 `analysis` 数组按 `overview.sessions` 顺序一一对应。旧报告没有此字段，需要重新审核。分析在本地完成，不加入远程审核包；不自动修改会话或应用补丁。
+
+```sh
+gap-doctor audit --session SESSION_ID | jq '.analysis[0] | {corrections,repeat_cost,recoveries,compactions}'
+gap-doctor reports REPORT_UUID | jq '.analysis[0].steps[] | select(.paired == false)'
+gap-doctor monitor --pid 12345 --session SESSION_ID --samples 60 --interval-ms 1000 > samples.jsonl
+```
+
+- 执行链：`steps` 按助手消息排序，包含所属启动序号、最近 user 记录序号、调用数、配对结果及随后自动验证的 ref。user 可能是系统生成的通知，验证按时间邻近关联。`corrections` 只关联显式草稿 ID 或同次运行中出错后同工具、相同原始参数的后续调用；`ok` 指工具未报错，不代表目标完成。
+- 成本：`repeats` 还包含同次运行同参数重复读写；不把同一并行批次视为先后重试。`repeat_result_bytes` 是重复结果长度，`repeat_cost` 是涉及的模型步骤整步成本，每步只计一次，不是可节省量。只按顺序对齐数量匹配且成功的 root 非摘要追踪，不对缺失数据插值。`covered` 表示三项成本都可得的步骤数。
+- 恢复：`recoveries` 从 interrupted 或未结束的 running 到下一次 running，按 turn_id 区分同轮续跑、新轮及未知；`gap_ms` 是两个标记间隔，`first_assistant_ms` 是同轮重启至首条助手记录，均非纯启动耗时。`budget_alerts` 检查额度回退、放宽、超限和恢复后快照缺失；无快照无法证明预算正常。`effect_alerts` 检查结果未知后和同轮恢复后再次出现的同参数调用，不证明实际副作用重复。
+- 压缩：`compactions` 检查保留边界、最近移出窗口的 user 文本是否逐字出现，以及压缩后 10 步内的同参数重读和读视图错误。仅对 Key Decisions 和 Inherited Key Decisions 中简单 `- key=value` 记录同摘要冲突、跨摘要变化及缺失数。重读可能是正常刷新，改写、决策更新也可能合理，不等于语义丢失。缺少依据时不能判断自然语言矛盾。
+- 资源：`resources.growth` 每 100 条及末条记录已提交字节与相对时间；`doctor_parse_us` 为 Doctor 本地读取解析耗时。`monitor` 仅支持 Linux /proc，独立采样指定 PID 的 RSS、线程、FD 与指定日志大小，输出逐样本及汇总 NDJSON。请自行核实 PID 与会话对应；不含子进程，不跟随重启。历史文件不能恢复过去的内存使用。
 
 ## 开发
 
