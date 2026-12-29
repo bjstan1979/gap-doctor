@@ -324,7 +324,7 @@ fn replay_background_notices() {
     let report: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(
         report["timeline"][2]["jobs"],
-        json!([{"job":1,"state":"completed","exit":0}])
+        json!([{"job":1,"state":"completed","exit":0,"start_ref":2,"write_signals_before_observation":0}])
     );
     assert_eq!(report["overview"]["sessions"][0]["observed_tools"], 1);
     assert_ne!(report["analysis"][0]["steps"][1]["user_sequence"], 4);

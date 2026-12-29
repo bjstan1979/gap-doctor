@@ -477,10 +477,40 @@ pub fn summary(i: usize, a: &Value) -> String {
         );
     }
     if let Some(events) = a["signals"].as_array().filter(|v| !v.is_empty()) {
-        text += "输出与后续操作（仅为证据，不代表验收通过）\n";
+        text += "后续验证（仅为证据，不代表验收通过）\n";
+        for e in events
+            .iter()
+            .filter(|e| e["signals"]["transition"].is_object())
+            .rev()
+            .take(16)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let t = &e["signals"]["transition"];
+            let label = match t["state"].as_str() {
+                Some("partial_export_check") => {
+                    "部分复核：CLI 导出及内容检查有通过迹象，未确认原文件"
+                }
+                Some("recheck_exit_zero") => "重跑退出零，验收范围待确认",
+                Some("retry_error") => "后续操作仍报错",
+                Some("draft_no_error") => "草稿重试未报错",
+                Some("same_paths_no_error") => "同路径再编辑未报错",
+                Some("conflict") => "验证信号冲突",
+                _ => "结果未知",
+            };
+            text += &format!("ref {} → {} · {label}\n", t["from"], e["ref"]);
+        }
+        text += "输出与后续操作（最近 24 条）\n";
         for e in events.iter().rev().take(24).rev() {
             let id = &e["ref"];
             for job in e["jobs"].as_array().into_iter().flatten() {
+                if let Some(n) = job["write_signals_before_observation"].as_u64() {
+                    text += &format!(
+                        "ref {} → {id} · 两次后台观测间 {n} 条编辑/写入信号，版本未知\n",
+                        job["start_ref"]
+                    );
+                }
                 text += &format!(
                     "ref {id} · 后台 #{} {} exit={} signal={}\n",
                     job["job"],

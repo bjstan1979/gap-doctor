@@ -1,4 +1,5 @@
 mod analysis;
+mod closure;
 mod diagnosis;
 mod evidence;
 mod export;
@@ -212,7 +213,7 @@ impl App {
         let mut input = tempfile::tempfile()?;
         let mut output = tempfile::tempfile()?;
         let prompt = format!(
-            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。signals 仅为输出特征，follow_up 为同目标后续操作，不证明已修复；background_notice 来自日志通知，verification_conflict 需复核。只回答调查报告，不使用工具。重点问题：{question}\n{}",
+            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。signals 仅为输出特征，follow_up 为同目标后续操作，不证明已修复；background_notice 来自日志通知，verification_conflict 需复核。transition 是后续证据：partial_export_check 表示 CLI 导出和内容检查有通过迹象，但未确认原产物；recheck_exit_zero 表示重跑退出零。shell_check.stages 是静态命令阶段，不是逐段退出码。write_signals_before_observation 只计任务观测之间的编辑信号，不证明并发写入或版本变化。只回答调查报告，不使用工具。重点问题：{question}\n{}",
             packet
         );
         input.write_all(prompt.as_bytes())?;

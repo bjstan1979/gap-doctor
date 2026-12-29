@@ -59,7 +59,14 @@ pub struct Tracker {
     conflicts: HashMap<String, usize>,
 }
 impl Tracker {
-    pub fn inspect(&mut self, call: &journal::Call, text: &str, id: usize, r: &mut Value) {
+    pub fn inspect(
+        &mut self,
+        call: &journal::Call,
+        text: &str,
+        id: usize,
+        r: &mut Value,
+        chain: &mut closure::Chain,
+    ) {
         let edit = r["tool"] == "edit";
         if !edit && r["tool"] != "bash" {
             return;
@@ -178,6 +185,9 @@ impl Tracker {
         } else {
             None
         };
+        if !edit && failure.is_none() {
+            chain.inspect(cmd, output, id, r);
+        }
         if failure.is_none()
             && !failed
             && !pipeline

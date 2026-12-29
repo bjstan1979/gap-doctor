@@ -41,6 +41,7 @@ impl Evidence {
         let mut args = Aliases::default();
         let mut jobs = HashMap::<String, usize>::new();
         let mut tracker = signals::Tracker::default();
+        let mut chain = closure::Chain::default();
         let mut failed = 0;
         let mut counts = BTreeMap::new();
         let mut status = None;
@@ -76,6 +77,7 @@ impl Evidence {
                         + 1;
                     if *s == RunStatus::Running {
                         tracker = signals::Tracker::default();
+                        chain.new_turn();
                         observed = 0;
                         continue;
                     }
@@ -164,7 +166,7 @@ impl Evidence {
                     let mut r =
                         json!({"type":"tool","tool":tool,"error":is_error,"bytes":content.len()});
                     if let Some((group, size, origin, c)) = calls.remove(tool_call_id.as_str()) {
-                        tracker.inspect(c, content, self.rows.len() + 1, &mut r);
+                        tracker.inspect(c, content, self.rows.len() + 1, &mut r, &mut chain);
                         r["call_ref"] = json!(origin);
                         r["args_group"] = json!(group);
                         r["args_bytes"] = json!(size);
@@ -251,6 +253,7 @@ impl Evidence {
                 "audit too large; select fewer sessions"
             );
             let index = self.rows.len() + 1;
+            chain.observe(&mut row, index);
             row["ref"] = json!(index);
             row["session"] = json!(sid);
             row["sequence"] = json!(n + 1);
@@ -333,6 +336,15 @@ impl Evidence {
                 r["jobs"].is_array() || r["signals"].is_object() || r["follow_up"].is_number()
             })
             .take(80)
+        {
+            refs.insert(r["ref"].as_u64().unwrap() as usize);
+        }
+        for r in self
+            .rows
+            .iter()
+            .skip(skip)
+            .filter(|r| r["signals"]["transition"].is_object())
+            .take(48)
         {
             refs.insert(r["ref"].as_u64().unwrap() as usize);
         }
