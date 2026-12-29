@@ -339,7 +339,7 @@ fn document(v: &Value, stale: bool) -> Text<'static> {
             doc.push_line(format!("审核包因容量限制省略 {n} 条事件").yellow());
         }
         if stale {
-            doc.push_line("会话已更新，以下为上次审核。按 a 重新审核。".yellow());
+            doc.push_line("会话已更新，以下为上次审核。按 F2 重新审核。".yellow());
         }
         doc.push_line("");
         doc.lines.extend(markdown::render(&clean(md)).lines);
@@ -596,9 +596,7 @@ impl View {
             right,
         );
         let line = match self.page {
-            Page::Sessions => {
-                "a 增量审核   A 完整审核   v 版本   Enter 导出   c 本地比较   g 联合审核 5 个"
-            }
+            Page::Sessions => "F2 增量  F3 完整  F4 联合  v 版本  Enter 导出  c 比较",
             Page::Models => "Enter set model",
             Page::Reports => "Enter 导出当前报告 .md",
         };
@@ -750,7 +748,7 @@ pub fn run(app: App) -> Result<()> {
         };
         if key.kind == KeyEventKind::Release
             || key.kind == KeyEventKind::Repeat
-                && matches!(key.code, K::Char('a' | 'A' | 'g' | 'x'))
+                && matches!(key.code, K::Char('x') | K::F(2..=4) | K::Enter)
         {
             continue;
         }
@@ -787,7 +785,7 @@ pub fn run(app: App) -> Result<()> {
                     }
                     K::Char('3') => {
                         auto_export = true;
-                        K::Char('a')
+                        K::F(2)
                     }
                     _ => return Ok(()),
                 }
@@ -863,11 +861,11 @@ pub fn run(app: App) -> Result<()> {
                         view.export(&app)
                     }
                 }
-                K::Enter | K::Char('c' | 'a' | 'A' | 'g')
+                K::Enter | K::Char('c') | K::F(2..=4)
                     if view.page == Page::Sessions && !view.files.is_empty() =>
                 {
-                    let review = matches!(code, K::Char('a' | 'A' | 'g'));
-                    let files = if matches!(code, K::Char('c' | 'g')) {
+                    let review = matches!(code, K::F(2..=4));
+                    let files = if matches!(code, K::Char('c') | K::F(4)) {
                         view.files.iter().take(5).cloned().collect()
                     } else {
                         vec![view.files[i].clone()]
@@ -886,7 +884,7 @@ pub fn run(app: App) -> Result<()> {
                             app.clone(),
                             p.clone(),
                             files,
-                            code == K::Char('a'),
+                            code == K::F(2),
                             auto_export,
                         ) {
                             Ok(()) => view.notice = " 审核已启动 · 可切换会话，按 x 取消".into(),
