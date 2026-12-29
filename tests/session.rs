@@ -222,6 +222,19 @@ fn sqlite_only_and_legacy_import() {
     fs::remove_file(file).unwrap();
     let saved: Value = serde_json::from_str(&run(d.path(), &["reports", &id], true)).unwrap();
     assert_eq!(v, saved);
+    let output = run(d.path(), &["export", &id], true);
+    let file = std::path::Path::new(output.trim());
+    let md = fs::read_to_string(file).unwrap();
+    assert!(md.contains("历史审核") && md.contains("脱敏证据索引") && !md.contains("SECRET"));
+    let stripped = run(d.path(), &["export", &id, "--local-only"], true);
+    assert!(
+        !fs::read_to_string(stripped.trim())
+            .unwrap()
+            .contains("历史审核")
+    );
+    fs::write(file, "用户修改").unwrap();
+    run(d.path(), &["export", &id], false);
+    assert_eq!(fs::read_to_string(file).unwrap(), "用户修改");
     let db = rusqlite::Connection::open(path.join("doctor.sqlite3")).unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM sources WHERE report=?1", [id], |r| {

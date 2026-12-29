@@ -30,6 +30,7 @@ struct View {
     state: ListState,
     body: Text<'static>,
     notice: String,
+    displayed: Option<String>,
     reviews: store::Reviews,
     labels: Vec<String>,
     scroll: u16,
@@ -250,8 +251,17 @@ fn document(v: &Value, stale: bool) -> Text<'static> {
     doc
 }
 impl View {
+    fn export(&mut self, app: &App) {
+        if let Some(id) = &self.displayed {
+            self.notice = match app.export(id, None, false) {
+                Ok(path) => format!(" ✓ 已导出 Markdown · 可直接发送此文件\n {}", path.display()),
+                Err(e) => format!("导出失败：{e:#}"),
+            };
+        }
+    }
     fn select(&mut self, app: &App, i: usize) {
         self.scroll = 0;
+        self.displayed = None;
         self.state.select((!self.items.is_empty()).then_some(i));
         let Some(item) = self.items.get(i) else {
             self.body = "No entries. Press r to refresh sessions.".into();
@@ -268,13 +278,17 @@ impl View {
                             .and_then(|f| io::copy(&mut f.take(64 * 1024 * 1024 + 1), &mut h))
                             .is_ok()
                             && h.finalize()[..] == digest[..];
+                        self.displayed = Some(id.clone());
                         document(&v, !current)
                     })
                 } else {
                     load(&self.files[i..=i]).map(|d|Text::from(describe(&json!({"overview":d.overview(),"analysis":d.analyses,"diagnosis":diagnosis::findings(&d)}),false)))
                 }
             }
-            Page::Reports => app.report(item).map(|v| document(&v, false)),
+            Page::Reports => app.report(item).map(|v| {
+                self.displayed = Some(item.clone());
+                document(&v, false)
+            }),
             Page::Models => Ok(format!(
                 "Press Enter to use {} for future reviews.\nYour main agent is unchanged.",
                 clean(item)
@@ -354,7 +368,12 @@ impl View {
     }
     fn draw(&mut self, f: &mut Frame, busy: Option<&str>) {
         let width = usize::from(f.area().width.max(1));
-        let rows = Line::raw(&self.notice).width().div_ceil(width).max(1);
+        let rows = self
+            .notice
+            .lines()
+            .map(|s| Line::raw(s).width().div_ceil(width))
+            .sum::<usize>()
+            .max(1);
         let [head, body, foot] = Layout::vertical([
             Constraint::Length(1 + rows.min(5) as u16),
             Constraint::Min(1),
@@ -362,14 +381,22 @@ impl View {
         ])
         .areas(f.area());
         f.render_widget(
-            Paragraph::new(vec![
-                Line::from(vec![
+            Paragraph::new(Text::from_iter(
+                std::iter::once(Line::from(vec![
                     " GAP DOCTOR  ".cyan().bold(),
                     clean(&self.model).gray(),
                     busy.unwrap_or("   ·   Local").yellow(),
-                ]),
-                Line::raw(&self.notice).green().bold(),
-            ])
+                ]))
+                .chain(self.notice.lines().map(|s| {
+                    Line::raw(s)
+                        .fg(if self.notice.starts_with("导出失败") {
+                            Color::Red
+                        } else {
+                            Color::Green
+                        })
+                        .bold()
+                })),
+            ))
             .wrap(Wrap { trim: false }),
             head,
         );
@@ -415,9 +442,11 @@ impl View {
             right,
         );
         let line = match self.page {
-            Page::Sessions => "Enter 保存本地诊断   a 模型审核   c 本地比较   A 联合审核最近 5 个",
+            Page::Sessions => {
+                "Enter 导出当前报告 .md   a 模型审核   c 本地比较   A 联合审核最近 5 个"
+            }
             Page::Models => "Enter set model",
-            Page::Reports => "已保存报告 · 只读",
+            Page::Reports => "Enter 导出当前报告 .md",
         };
         f.render_widget(
             Paragraph::new(format!(
@@ -430,7 +459,7 @@ impl View {
 }
 enum Reply {
     Models(Vec<String>),
-    Report(Value),
+    Report(Value, bool),
 }
 pub fn run(app: App) -> Result<()> {
     let mut view = View {
@@ -440,6 +469,7 @@ pub fn run(app: App) -> Result<()> {
         state: ListState::default(),
         body: Text::default(),
         notice: String::new(),
+        displayed: None,
         reviews: Default::default(),
         labels: vec![],
         scroll: 0,
@@ -458,7 +488,7 @@ pub fn run(app: App) -> Result<()> {
             view.scroll = 0;
             match reply {
                 Ok(Reply::Models(m)) => view.show(&app, Page::Models, m)?,
-                Ok(Reply::Report(v)) => {
+                Ok(Reply::Report(v, export_after_save)) => {
                     view.reviews = app.reviews()?;
                     view.labels = view
                         .files
@@ -470,12 +500,12 @@ pub fn run(app: App) -> Result<()> {
                     } else {
                         "本地报告"
                     };
-                    view.notice = clean(&format!(
-                        " ✓ {kind}已保存 · 按 h 查看历史报告 · {}",
-                        app.db_path().display()
-                    ))
-                    .replace('\n', " ");
-                    view.body = document(&v, false)
+                    view.displayed = v["id"].as_str().map(str::to_owned);
+                    view.notice = format!(" ✓ {kind}已存入历史 · Enter 导出 Markdown · h 查看历史");
+                    view.body = document(&v, false);
+                    if export_after_save {
+                        view.export(&app);
+                    }
                 }
                 Err(e) => view.body = clean(&format!("{e:#}")).into(),
             }
@@ -525,6 +555,7 @@ pub fn run(app: App) -> Result<()> {
                         let _ = tx.send(app.models().map(Reply::Models));
                     });
                 }
+                K::Enter if view.displayed.is_some() => view.export(&app),
                 K::Enter | K::Char('c' | 'a' | 'A')
                     if view.page == Page::Sessions && !view.files.is_empty() =>
                 {
@@ -538,6 +569,8 @@ pub fn run(app: App) -> Result<()> {
                     let tx = tx.clone();
                     busy = Some(if review {
                         "   Reviewing…"
+                    } else if key.code == K::Enter {
+                        "   正在导出…"
                     } else {
                         "   正在保存…"
                     });
@@ -545,7 +578,7 @@ pub fn run(app: App) -> Result<()> {
                         let _ = tx.send(
                             load(&files)
                                 .and_then(|d| app.save(&d, review, ""))
-                                .map(Reply::Report),
+                                .map(|v| Reply::Report(v, key.code == K::Enter)),
                         );
                     });
                 }

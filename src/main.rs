@@ -1,6 +1,7 @@
 mod analysis;
 mod diagnosis;
 mod evidence;
+mod export;
 mod journal;
 mod markdown;
 mod monitor;
@@ -68,6 +69,14 @@ enum Action {
         id: Option<String>,
         #[arg(long, requires = "id")]
         event: Option<usize>,
+    },
+    /// Export one portable Markdown report. Use --local-only to omit model text.
+    Export {
+        id: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        local_only: bool,
     },
     /// Compare two saved single-session reports locally (baseline, candidate)
     Compare { baseline: String, candidate: String },
@@ -299,7 +308,12 @@ fn main() -> Result<()> {
     let app = App::open()?;
     if matches!(
         cli.action,
-        None | Some(Action::Audit { .. } | Action::Reports { .. } | Action::Compare { .. })
+        None | Some(
+            Action::Export { .. }
+                | Action::Audit { .. }
+                | Action::Reports { .. }
+                | Action::Compare { .. }
+        )
     ) {
         app.import_legacy()?;
     }
@@ -327,6 +341,11 @@ fn main() -> Result<()> {
                 println!("{m}")
             }
         }
+        Some(Action::Export {
+            id,
+            output,
+            local_only,
+        }) => println!("{}", app.export(&id, output, local_only)?.display()),
         Some(Action::Compare {
             baseline,
             candidate,
