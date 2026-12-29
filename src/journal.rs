@@ -85,7 +85,7 @@ pub struct Entry {
 }
 
 // Ignore only incomplete tails. A broken interior batch invalidates the evidence.
-pub fn read(path: &Path) -> Result<(Vec<Entry>, bool)> {
+pub fn read(path: &Path) -> Result<(Vec<Entry>, bool, Vec<u8>)> {
     const MAX: u64 = 64 * 1024 * 1024;
     let mut bytes = vec![];
     fs::File::open(path)?
@@ -141,7 +141,8 @@ pub fn read(path: &Path) -> Result<(Vec<Entry>, bool)> {
         entries.truncate(base);
         torn = true
     }
-    Ok((entries, torn))
+    use sha2::Digest;
+    Ok((entries, torn, sha2::Sha256::digest(&bytes).to_vec()))
 }
 
 pub fn list(root: &Path) -> Result<Vec<PathBuf>> {

@@ -2,6 +2,12 @@
 
 独立的 Gap 会话分析工具。无参数运行 `gap-doctor` 打开全屏 TUI。浏览、统计、比较和保存本地报告不需要安装 Gap，也不会启动模型。
 
+## 会话与报告
+
+左栏取会话开头的首条用户请求作为标题，显示最近修改时间、项目名。标题仅在本机展示，不写入审核证据。✓ 表示有模型审核；切回会话或重启自动查看最近一次成功的单会话审核，无单独审核时回看联合报告。日志变化会标记旧报告。右栏优先渲染 Markdown，按 h 查看历史版本。
+
+审核结果、事件与会话关联事务写入数据目录下的 `doctor.sqlite3`，不生成报告 JSON 文件。旧 `reports/*.json` 自动导入一次，原件保留；单会话旧审核须唯一匹配完整时间线和概览才自动关联。CLI 继续以 JSON 输出，旧报告编号不变。
+
 ## 交互
 
 | 按键 | 操作 |
@@ -43,7 +49,7 @@ Linux 默认从 `~/.gap-harness/sessions` 读取，Windows 默认从 exe 旁的 
 ## 本地诊断（报告 schema 2）
 
 ```sh
-gap-doctor audit --last 5 --summary       # 中文摘要，仍保存完整 JSON
+gap-doctor audit --last 5 --summary       # 中文摘要，完整报告写入 SQLite
 gap-doctor reports UUID --event 78       # 引用及同会话前后各两条事件
 gap-doctor compare BASE_UUID NEW_UUID    # 两份新版单会话报告，后者减前者
 ```

@@ -2,7 +2,9 @@ mod analysis;
 mod diagnosis;
 mod evidence;
 mod journal;
+mod markdown;
 mod monitor;
+mod store;
 mod tui;
 
 use anyhow::{Context, Result, ensure};
@@ -229,12 +231,8 @@ impl App {
         );
         Ok(json!({"model":route,"diagnosis":result["text"],"usage":result["usage"]}))
     }
-    fn reports(&self) -> PathBuf {
-        self.home.join("reports")
-    }
     fn save(&self, data: &Evidence, review: bool, question: &str) -> Result<Value> {
-        let dir = self.reports();
-        fs::create_dir_all(&dir)?;
+        let mut db = self.db()?;
         let id = Uuid::now_v7().to_string();
         let mut report = json!({"schema":2,"analysis":data.analyses,"id":id,"overview":data.overview(),"timeline":data.rows,"diagnosis":diagnosis::findings(data)});
         let mut failure = None;
@@ -247,39 +245,30 @@ impl App {
                 }
             }
         }
-        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer(&mut file, &report)?;
-        file.persist_noclobber(dir.join(format!("{id}.json")))?;
+        store::insert(&mut db, &report, &data.sources)?;
         if let Some(err) = failure {
             return Err(err.context(format!("local report saved as {id}")));
         }
         Ok(report)
     }
     fn reports_list(&self) -> Result<Vec<String>> {
-        let dir = self.reports();
-        if !dir.try_exists()? {
-            return Ok(vec![]);
-        }
-        let mut ids = vec![];
-        for item in fs::read_dir(dir)? {
-            let f = item?;
-            if f.file_type()?.is_file()
-                && let Some(id) = f.file_name().to_str().and_then(|s| s.strip_suffix(".json"))
-                && Uuid::parse_str(id).is_ok()
-            {
-                ids.push(id.to_owned())
-            }
-        }
-        ids.sort();
-        ids.reverse();
-        Ok(ids)
+        Ok(self
+            .db()?
+            .prepare("SELECT id FROM reports ORDER BY id DESC")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
     fn report(&self, id: &str) -> Result<Value> {
-        let path = self
-            .reports()
-            .join(format!("{}.json", Uuid::parse_str(id)?));
-        ensure!(fs::symlink_metadata(&path)?.is_file(), "invalid report");
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
+        let (raw, md): (Vec<u8>, Option<String>) = self.db()?.query_row(
+            "SELECT payload,markdown FROM reports WHERE id=?1",
+            [Uuid::parse_str(id)?.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut v: Value = rmp_serde::from_slice(&raw)?;
+        if let Some(md) = md {
+            v["review"]["diagnosis"] = json!(md);
+        }
+        Ok(v)
     }
 }
 fn split(route: &str) -> Result<(&str, &str)> {
@@ -308,6 +297,12 @@ fn load(files: &[PathBuf]) -> Result<Evidence> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let app = App::open()?;
+    if matches!(
+        cli.action,
+        None | Some(Action::Audit { .. } | Action::Reports { .. } | Action::Compare { .. })
+    ) {
+        app.import_legacy()?;
+    }
     match cli.action {
         None => tui::run(app)?,
         Some(Action::Monitor {

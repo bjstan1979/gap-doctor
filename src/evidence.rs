@@ -24,6 +24,7 @@ impl<'a> Aliases<'a> {
 pub(super) struct Evidence {
     pub sessions: Vec<Value>,
     pub analyses: Vec<Value>,
+    pub sources: Vec<store::Source>,
     pub rows: Vec<Value>,
     pub groups: BTreeMap<String, Vec<usize>>,
     models: Vec<String>,
@@ -32,7 +33,8 @@ pub(super) struct Evidence {
 impl Evidence {
     pub fn add(&mut self, path: &Path) -> Result<()> {
         let started = std::time::Instant::now();
-        let (entries, torn) = journal::read(path)?;
+        let (entries, torn, digest) = journal::read(path)?;
+        self.sources.push((store::key(path), digest));
         let parse_us = started.elapsed().as_micros();
         let sid = self.sessions.len() + 1;
         let mut calls = HashMap::new();

@@ -202,6 +202,35 @@ fn monitor_live_process() {
         false,
     );
 }
+#[test]
+fn sqlite_only_and_legacy_import() {
+    let d = fixture(vec![call("x")]);
+    let path = d.path().join("data");
+    let original = run(d.path(), &["audit"], true);
+    assert!(!path.join("reports").exists());
+    assert!(path.join("doctor.sqlite3").is_file());
+    let mut v: Value = serde_json::from_str(&original).unwrap();
+    let id = uuid::Uuid::now_v7().to_string();
+    v["id"] = json!(id);
+    v["review"] = json!({"model":"demo","diagnosis":"## 历史审核"});
+    fs::create_dir(path.join("reports")).unwrap();
+    let file = path.join("reports").join(format!("{id}.json"));
+    fs::write(&file, v.to_string()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(run(d.path(), &["reports"], true).lines().count(), 2);
+    }
+    fs::remove_file(file).unwrap();
+    let saved: Value = serde_json::from_str(&run(d.path(), &["reports", &id], true)).unwrap();
+    assert_eq!(v, saved);
+    let db = rusqlite::Connection::open(path.join("doctor.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM sources WHERE report=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        1
+    );
+}
 fn call(id: &str) -> Value {
     json!({"type":"message","message":{"role":"assistant","tool_calls":[{"id":id,"arguments":"SECRET"}]}})
 }

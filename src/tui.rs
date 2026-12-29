@@ -28,7 +28,9 @@ struct View {
     files: Vec<PathBuf>,
     items: Vec<String>,
     state: ListState,
-    body: String,
+    body: Text<'static>,
+    reviews: store::Reviews,
+    labels: Vec<String>,
     scroll: u16,
     model: String,
 }
@@ -133,7 +135,7 @@ pub fn describe(v: &Value, timeline: bool) -> String {
             }
         }
     }
-    if let Some(s) = v["review"]["diagnosis"].as_str() {
+    if !timeline && let Some(s) = v["review"]["diagnosis"].as_str() {
         text += &format!("\nModel review  ·  {}\n{}\n", v["review"]["model"], s)
     }
     if let Some(s) = v["review_error"].as_str() {
@@ -151,10 +153,100 @@ pub fn describe(v: &Value, timeline: bool) -> String {
             )
         }
         if rows.len() > 300 {
-            text += "More events in the saved JSON report.\n"
+            text += "完整事件已保存，使用 reports --event 查看。\n"
         }
     }
     clean(&text)
+}
+fn stamp(time: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(time)
+        .format("%m-%d %H:%M")
+        .to_string()
+}
+fn session_label(p: &Path, reviewed: bool) -> String {
+    use std::io::{BufRead, Read};
+    let mut title = None;
+    if let Ok(f) = fs::File::open(p) {
+        for s in io::BufReader::new(f.take(512 * 1024))
+            .lines()
+            .map_while(Result::ok)
+        {
+            if let Ok(v) = serde_json::from_str::<Value>(&s)
+                && v["message"]["role"] == "user"
+                && let Some(t) = v["message"]["content"].as_str().map(str::trim)
+                && !t.is_empty()
+                && ![
+                    "[Alarm ringing]",
+                    "[Background task update]",
+                    "[Harness recovery]",
+                    "[Channel wakeup]",
+                    "[checkpoint rollback completed]",
+                ]
+                .iter()
+                .any(|x| t.starts_with(x))
+            {
+                title = Some(
+                    clean(t)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(100)
+                        .collect::<String>(),
+                );
+                break;
+            }
+        }
+    }
+    let work = p
+        .parent()
+        .and_then(|d| fs::read_to_string(d.join(".cwd")).ok())
+        .or_else(|| fs::read_to_string(p.with_extension("cwd")).ok())
+        .unwrap_or_default();
+    let name = work
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未知项目");
+    let time = p
+        .metadata()
+        .and_then(|m| m.modified())
+        .map(stamp)
+        .unwrap_or_default();
+    format!(
+        "{}{}\n{} · {}",
+        if reviewed { "✓ " } else { "" },
+        title.as_deref().unwrap_or("未命名会话"),
+        time,
+        clean(name).replace('\n', " ")
+    )
+}
+fn document(v: &Value, stale: bool) -> Text<'static> {
+    let mut doc = Text::default();
+    if let Some(md) = v["review"]["diagnosis"].as_str() {
+        let n = v["overview"]["sessions"].as_array().map_or(0, Vec::len);
+        doc.push_line(
+            format!(
+                "{} · {}",
+                if n > 1 {
+                    format!("联合审核（{n} 个会话）")
+                } else {
+                    "模型审核".into()
+                },
+                clean(v["review"]["model"].as_str().unwrap_or(""))
+            )
+            .cyan(),
+        );
+        if stale {
+            doc.push_line("会话已更新，以下为上次审核。按 a 重新审核。".yellow());
+        }
+        doc.push_line("");
+        doc.lines.extend(markdown::render(&clean(md)).lines);
+        doc.push_line("── 审核时的本地诊断 ──".cyan());
+    }
+    doc.lines.extend(Text::from(describe(v, true)).lines);
+    doc
 }
 impl View {
     fn select(&mut self, app: &App, i: usize) {
@@ -165,43 +257,93 @@ impl View {
             return;
         };
         let result = match self.page {
-            Page::Sessions => load(&self.files[i..=i]).map(|d| {
-                describe(
-                    &json!({"overview":d.overview(),"analysis":d.analyses,"diagnosis":diagnosis::findings(&d)}),
-                    false,
-                )
-            }),
-            Page::Reports => app.report(item).map(|v| describe(&v, true)),
+            Page::Sessions => {
+                if let Some((id, digest)) = self.reviews.get(&store::key(&self.files[i])) {
+                    app.report(id).map(|v| {
+                        use sha2::Digest;
+                        use std::io::Read;
+                        let mut h = sha2::Sha256::new();
+                        let current = fs::File::open(&self.files[i])
+                            .and_then(|f| io::copy(&mut f.take(64 * 1024 * 1024 + 1), &mut h))
+                            .is_ok()
+                            && h.finalize()[..] == digest[..];
+                        document(&v, !current)
+                    })
+                } else {
+                    load(&self.files[i..=i]).map(|d|Text::from(describe(&json!({"overview":d.overview(),"analysis":d.analyses,"diagnosis":diagnosis::findings(&d)}),false)))
+                }
+            }
+            Page::Reports => app.report(item).map(|v| document(&v, false)),
             Page::Models => Ok(format!(
                 "Press Enter to use {} for future reviews.\nYour main agent is unchanged.",
                 clean(item)
-            )),
+            )
+            .into()),
         };
-        self.body = result.unwrap_or_else(|e| clean(&format!("{e:#}")));
+        self.body = result.unwrap_or_else(|e| clean(&format!("{e:#}")).into());
     }
     fn show(&mut self, app: &App, page: Page, models: Vec<String>) -> Result<()> {
         let items = match page {
             Page::Sessions => {
                 self.files = journal::list(&app.gap)?;
+                self.reviews = app.reviews()?;
                 self.files
                     .iter()
-                    .map(|p| {
-                        format!(
-                            "{}  · {}",
-                            p.file_stem().unwrap_or_default().to_string_lossy(),
-                            p.parent()
-                                .and_then(Path::file_name)
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .chars()
-                                .take(11)
-                                .collect::<String>()
-                        )
-                    })
+                    .map(|p| session_label(p, self.reviews.contains_key(&store::key(p))))
                     .collect()
             }
             Page::Reports => app.reports_list()?,
             Page::Models => models,
+        };
+        self.labels = if page == Page::Reports {
+            let db = app.db()?;
+            let names = journal::list(&app.gap)?
+                .into_iter()
+                .map(|p| (store::key(&p), p))
+                .collect::<std::collections::HashMap<_, _>>();
+            let mut q = db.prepare("SELECT model, sessions, markdown IS NOT NULL, (SELECT session_key FROM sources WHERE report=id LIMIT 1) FROM reports WHERE id=?1")?;
+            items
+                .iter()
+                .map(|id| {
+                    q.query_row([id], |r| {
+                        let model: Option<String> = r.get(0)?;
+                        let n: usize = r.get(1)?;
+                        let review: bool = r.get(2)?;
+                        let time = Uuid::parse_str(id)
+                            .ok()
+                            .and_then(|id| id.get_timestamp())
+                            .map(|t| {
+                                stamp(
+                                    std::time::UNIX_EPOCH
+                                        + std::time::Duration::from_secs(t.to_unix().0),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let title = r
+                            .get::<_, Option<Vec<u8>>>(3)?
+                            .and_then(|key| names.get(&key))
+                            .filter(|_| n == 1)
+                            .map(|p| {
+                                session_label(p, false)
+                                    .lines()
+                                    .next()
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            })
+                            .unwrap_or_else(|| model.unwrap_or_else(|| format!("{n} 个会话")));
+                        Ok(format!(
+                            "{title}\n{time} · {} · {n} 会话",
+                            if review {
+                                "模型审核"
+                            } else {
+                                "本地诊断"
+                            }
+                        ))
+                    })
+                })
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            items.clone()
         };
         self.items = items;
         self.page = page;
@@ -228,33 +370,51 @@ impl View {
             Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
                 .areas(body);
         let title = match self.page {
-            Page::Sessions => " Sessions ",
-            Page::Reports => " Reports ",
+            Page::Sessions => " 会话 · ✓ 已审核 ",
+            Page::Reports => " 历史报告 ",
             Page::Models => " Models ",
         };
         f.render_stateful_widget(
-            List::new(self.items.iter().map(|s| clean(s).replace('\n', " ")))
-                .block(Block::bordered().title(title))
-                .highlight_style(Style::new().black().on_cyan().bold())
-                .highlight_symbol("› "),
+            List::new(self.labels.iter().map(|s| {
+                let mut parts = s.lines();
+                let mut title = String::new();
+                let limit = left.width.saturating_sub(5) as usize;
+                let mut width = 0;
+                for ch in parts.next().unwrap_or_default().chars() {
+                    width += Span::raw(ch.to_string()).width();
+                    if width > limit {
+                        title.push('…');
+                        break;
+                    }
+                    title.push(ch);
+                }
+                let mut lines = vec![Line::from(clean(&title)).bold()];
+                if let Some(meta) = parts.next() {
+                    lines.push(Line::from(clean(meta)).dark_gray());
+                }
+                Text::from(lines)
+            }))
+            .block(Block::bordered().title(title))
+            .highlight_style(Style::new().black().on_cyan().bold())
+            .highlight_symbol("› "),
             left,
             &mut self.state,
         );
         f.render_widget(
-            Paragraph::new(self.body.as_str())
+            Paragraph::new(self.body.clone())
                 .wrap(Wrap { trim: false })
                 .scroll((self.scroll, 0))
-                .block(Block::bordered().title(" Analysis ")),
+                .block(Block::bordered().title(" 诊断详情 ")),
             right,
         );
         let line = match self.page {
-            Page::Sessions => "Enter save   a send review   c last 5 local   A send last 5",
+            Page::Sessions => "Enter 保存本地诊断   a 模型审核   c 本地比较   A 联合审核最近 5 个",
             Page::Models => "Enter set model",
-            Page::Reports => "Read-only saved reports",
+            Page::Reports => "已保存报告 · 只读",
         };
         f.render_widget(
             Paragraph::new(format!(
-                " {line}\n r sessions   h reports   m models   PgUp/Dn scroll   q quit"
+                " {line}\n r 会话   h 历史报告   m 选择模型   PgUp/Dn 滚动   q 退出"
             ))
             .cyan(),
             foot,
@@ -263,7 +423,7 @@ impl View {
 }
 enum Reply {
     Models(Vec<String>),
-    Report(String),
+    Report(Value),
 }
 pub fn run(app: App) -> Result<()> {
     let mut view = View {
@@ -271,7 +431,9 @@ pub fn run(app: App) -> Result<()> {
         files: vec![],
         items: vec![],
         state: ListState::default(),
-        body: String::new(),
+        body: Text::default(),
+        reviews: Default::default(),
+        labels: vec![],
         scroll: 0,
         model: app.route()?.unwrap_or_else(|| "No model".into()),
     };
@@ -288,8 +450,16 @@ pub fn run(app: App) -> Result<()> {
             view.scroll = 0;
             match reply {
                 Ok(Reply::Models(m)) => view.show(&app, Page::Models, m)?,
-                Ok(Reply::Report(s)) => view.body = s,
-                Err(e) => view.body = clean(&format!("{e:#}")),
+                Ok(Reply::Report(v)) => {
+                    view.reviews = app.reviews()?;
+                    view.labels = view
+                        .files
+                        .iter()
+                        .map(|p| session_label(p, view.reviews.contains_key(&store::key(p))))
+                        .collect();
+                    view.body = document(&v, false)
+                }
+                Err(e) => view.body = clean(&format!("{e:#}")).into(),
             }
         }
         terminal.draw(|f| view.draw(f, busy))?;
@@ -354,7 +524,7 @@ pub fn run(app: App) -> Result<()> {
                         let _ = tx.send(
                             load(&files)
                                 .and_then(|d| app.save(&d, review, ""))
-                                .map(|v| Reply::Report(describe(&v, true))),
+                                .map(Reply::Report),
                         );
                     });
                 }
@@ -364,7 +534,7 @@ pub fn run(app: App) -> Result<()> {
         })();
         if let Err(e) = res {
             view.scroll = 0;
-            view.body = clean(&format!("{e:#}"))
+            view.body = clean(&format!("{e:#}")).into()
         }
     }
     Ok(())
