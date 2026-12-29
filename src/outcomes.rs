@@ -4,14 +4,31 @@ use journal::{ChatMessage, Entry, SessionPayload};
 use std::collections::HashMap;
 
 fn feedback(text: &str, first: bool) -> (&'static str, &'static str, &'static str) {
-    let text = text.trim().to_ascii_lowercase();
+    let text = text
+        .trim()
+        .trim_end_matches(['。', '！', '!', '.'])
+        .to_ascii_lowercase();
     let has = |terms: &[&str]| terms.iter().any(|s| text.contains(s));
     if matches!(
         text.as_str(),
         "取消" | "停止" | "算了" | "不用做了" | "stop" | "cancel"
     ) {
         ("cancel", "stop_request", "high")
+    } else if has(&["新任务", "另外一个任务", "new task"]) {
+        ("new_task", "explicit_task", "high")
     } else if has(&[
+        "不是我要的",
+        "理解错了",
+        "不符合需求",
+        "不好用",
+        "操作不便",
+        "太慢了",
+        "闪退",
+        "又坏了",
+        "无法使用",
+        "难以阅读",
+        "看得眼睛累",
+        "hard to read",
         "不舒服",
         "不满意",
         "还是不行",
@@ -51,12 +68,133 @@ fn feedback(text: &str, first: bool) -> (&'static str, &'static str, &'static st
         "continue",
     ]) {
         ("continue", "continuation_cue", "medium")
-    } else if has(&["新任务", "另外一个任务", "new task"]) {
-        ("new_task", "explicit_task", "high")
     } else if first {
         ("new_task", "first_message", "low")
     } else {
         ("unknown", "no_clear_cue", "low")
+    }
+}
+
+fn category(text: &str) -> &'static str {
+    let t = text.to_ascii_lowercase();
+    for (name, terms) in [
+        (
+            "readability",
+            &[
+                "阅读",
+                "看不清",
+                "眼睛",
+                "可读性",
+                "hard to read",
+                "readability",
+            ][..],
+        ),
+        (
+            "visual",
+            &["颜色", "配色", "对比度", "布局", "字体", "contrast"],
+        ),
+        ("performance", &["太慢", "耗时", "卡顿", "延迟", "too slow"]),
+        (
+            "regression",
+            &["又坏了", "以前可以", "回归问题", "regression"],
+        ),
+        (
+            "requirement_mismatch",
+            &["不是我要的", "理解错了", "不符合需求"],
+        ),
+        ("usability", &["操作不便", "难用", "不好用", "不方便"]),
+        (
+            "functional",
+            &["报错", "闪退", "无法使用", "崩溃", "doesn't work"],
+        ),
+    ] {
+        if terms.iter().any(|s| t.contains(s)) {
+            return name;
+        }
+    }
+    "unknown"
+}
+
+// Walk rows once. Prior observations stay within the inferred task; follow-up
+// stops at the next user message. An edit may carry its own verification.
+fn link_feedback(messages: &mut [Value], rows: &[Value]) {
+    let (mut test, mut release, mut end) = (Value::Null, Value::Null, Value::Null);
+    let mut interrupted = false;
+    let Some(first) = messages.first() else {
+        return;
+    };
+    let mut index = rows.partition_point(|r| r["sequence"].as_u64() < first["sequence"].as_u64());
+    for i in 0..messages.len() {
+        let until = messages
+            .get(i + 1)
+            .and_then(|m| m["sequence"].as_u64())
+            .unwrap_or(u64::MAX);
+        let m = &mut messages[i];
+        if m["kind"] == "new_task" {
+            test = Value::Null;
+            release = Value::Null;
+            end = Value::Null;
+            interrupted = false;
+        }
+        m["prior_test_ok_ref"] = test.clone();
+        m["prior_release_tui_ref"] = release.clone();
+        m["prior_end_ref"] = end.clone();
+        let resume = interrupted && m["kind"] == "continue";
+        interrupted = false;
+        while let Some(r) = rows
+            .get(index)
+            .filter(|r| r["sequence"].as_u64().unwrap() < until)
+        {
+            index += 1;
+            let id = &r["ref"];
+            let s = &r["signals"];
+            if r["type"] == "end" {
+                end = id.clone();
+                interrupted = matches!(r["status"].as_str(), Some("cancelled" | "interrupted"));
+            }
+            if matches!(r["tool"].as_str(), Some("edit" | "write"))
+                && (r["error"] == false || s["applied"] == true)
+            {
+                m["edit_ref"] = id.clone();
+                m["retest_ok_ref"] = Value::Null;
+            }
+            if r["error"] == true
+                || r["exit"].as_i64().is_some_and(|n| n != 0)
+                || s["failure"].is_string()
+                || s["runs_truncated"] == true
+                || r["jobs"].as_array().is_some_and(|a| {
+                    a.len() != 1
+                        || !matches!(
+                            a[0]["state"].as_str(),
+                            Some("completed" | "succeeded" | "exited")
+                        )
+                        || a[0]["exit"].as_i64().is_some_and(|n| n != 0)
+                        || !a[0]["signal"].is_null()
+                })
+            {
+                continue;
+            }
+            if s["release_exe_selected"] == true {
+                release = id.clone();
+                m["release_tui_ref"] = id.clone();
+            }
+            if s["test_runs"].as_array().is_some_and(|a| {
+                a.iter().any(|v| v["outcome"] == "ok")
+                    && !a.iter().any(|v| v["outcome"] == "failed")
+            }) {
+                test = id.clone();
+                if !m["edit_ref"].is_null() {
+                    m["retest_ok_ref"] = id.clone();
+                }
+            }
+        }
+        m["relation"] = json!(match m["kind"].as_str() {
+            Some("change") => "requirement_change",
+            Some("defect") if !m["edit_ref"].is_null() => "defect_rework_candidate",
+            Some("continue") if resume => "interruption_resume",
+            Some("rework") => "rework_requested",
+            _ => "unclassified",
+        });
     }
 }
 
@@ -87,9 +225,10 @@ pub fn collect(rows: &[Value], entries: &[Entry], steps: &Value, session: &Value
         {
             let (kind, basis, confidence) = feedback(content, messages.is_empty());
             messages
-                .push(json!({"sequence":i+1,"kind":kind,"basis":basis,"confidence":confidence}));
+                .push(json!({"sequence":i+1,"category":category(content),"kind":kind,"basis":basis,"confidence":confidence}));
         }
     }
+    link_feedback(&mut messages, rows);
     let mut jobs = HashMap::new();
     let mut active = std::collections::BTreeMap::<(bool, u64), Failure>::new();
     let mut chains = vec![];
@@ -237,7 +376,7 @@ pub fn collect(rows: &[Value], entries: &[Entry], steps: &Value, session: &Value
             .map(|f| json!({"events":f.events,"attempts":f.attempts})),
     );
     chains.sort_by_key(|c| c["events"][0]["ref"].as_u64());
-    json!({"unpaired":session["unpaired"],"pending":session["pending"],"jobs":jobs.len(),"unfinished_jobs":jobs.values().filter(|v|!**v).count(),"release_tui":release.iter().rev().take(4).collect::<Vec<_>>(),"feedback_count":messages.len(),"feedback":&messages[messages.len().saturating_sub(16)..],"recovered":recovered,"chains_total":total,"recovery_rate":(total>0).then(||recovered as f64/total as f64),"chains":&chains[total.saturating_sub(8)..]})
+    json!({"feedback_version":2,"unpaired":session["unpaired"],"pending":session["pending"],"jobs":jobs.len(),"unfinished_jobs":jobs.values().filter(|v|!**v).count(),"release_tui":release.iter().rev().take(4).collect::<Vec<_>>(),"feedback_count":messages.len(),"feedback":&messages[messages.len().saturating_sub(16)..],"recovered":recovered,"chains_total":total,"recovery_rate":(total>0).then(||recovered as f64/total as f64),"chains":&chains[total.saturating_sub(8)..]})
 }
 
 pub fn summary(o: &Value) -> String {
@@ -297,9 +436,22 @@ pub fn summary(o: &Value) -> String {
     }
     for m in o["feedback"].as_array().into_iter().flatten() {
         s += &format!(
-            "用户信号（推测）序号 {} · {} / {} / {}\n",
-            m["sequence"], m["kind"], m["basis"], m["confidence"]
+            "用户信号（推测）序号 {} · {} / {} / {} / {} · {}\n",
+            m["sequence"], m["kind"], m["category"], m["basis"], m["confidence"], m["relation"]
         );
+        if m["kind"] == "defect" && m["category"].is_string() {
+            let reference = |k: &str| {
+                m[k].as_u64()
+                    .map_or_else(|| "未见".into(), |id| format!("#{id}"))
+            };
+            s += &format!(
+                "  此前测试通过 {} · Release TUI {} → 反馈后编辑 {} · 复验通过 {}（仅时间关联）\n",
+                reference("prior_test_ok_ref"),
+                reference("prior_release_tui_ref"),
+                reference("edit_ref"),
+                reference("retest_ok_ref")
+            );
+        }
     }
     s
 }

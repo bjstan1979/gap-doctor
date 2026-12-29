@@ -220,7 +220,7 @@ impl App {
         let mut input = tempfile::tempfile()?;
         let mut output = tempfile::tempfile()?;
         let prompt = format!(
-            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。signals 仅为输出特征，follow_up 为同目标后续操作，不证明已修复；background_notice 来自日志通知，verification_conflict 需复核。transition 是后续证据：partial_export_check 表示 CLI 导出和内容检查有通过迹象，但未确认原产物；recheck_exit_zero 表示重跑退出零。shell_check.stages 是静态命令阶段，不是逐段退出码。write_signals_before_observation 只计任务观测之间的编辑信号，不证明并发写入或版本变化。delivery 中独立验收为用户提供；区别运行中断、测试摘要与交付。测试计数非唯一用例，转失败或数量下降需核对范围；事件间隔不等于推理耗时。只回答调查报告，不使用工具。重点问题：{question}\n{}",
+            "用中文审核脱敏执行记录。首节必须是「任务结果与用户反馈」，分列工程执行、验证结果、用户目标达成三项判断及证据，摘要优先说明对用户影响最大的差距。先检查各 session 的 outcomes.feedback，引用用户日志 sequence（不是 ref）及关联事件 ref。若有负面信号，必须分析此前通过的检查是否覆盖该质量维度、后续改动和复验、是否有用户确认；提出能直接检验该维度的最小验收方法。kind/category/relation 是启发式推测，不是用户原话；前后关联不证明同一目标或因果。区分需求变化、缺陷返工与中断续跑，不把继续、沉默或自动化通过视为满意。无证据时明确未知，不臆造目标。随后简述纠错效率、浪费、异常指标及潜在框架缺陷，有跨会话证据才总结模式。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。signals 仅为输出特征，follow_up 为同目标后续操作，不证明已修复；background_notice 来自日志通知，verification_conflict 需复核。transition 是后续证据：partial_export_check 表示 CLI 导出和内容检查有通过迹象，但未确认原产物；recheck_exit_zero 表示重跑退出零。shell_check.stages 是静态命令阶段，不是逐段退出码。write_signals_before_observation 只计任务观测之间的编辑信号，不证明并发写入或版本变化。delivery 中独立验收为用户提供；区别运行中断、测试摘要与交付。测试计数非唯一用例，转失败或数量下降需核对范围；事件间隔不等于推理耗时。只回答调查报告，不使用工具。重点问题：{question}\n{}",
             packet
         );
         input.write_all(prompt.as_bytes())?;

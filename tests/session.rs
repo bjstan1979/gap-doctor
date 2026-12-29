@@ -363,6 +363,42 @@ fn replay_verification_conflict_and_draft_recheck() {
     assert_eq!(report["overview"]["sessions"][0]["errors"], 3);
 }
 #[test]
+fn feedback_links_respect_boundaries() {
+    let user = |s: &str| json!({"type":"message","message":{"role":"user","content":s}});
+    let mut pass = ok("p", "bash");
+    pass["message"]["content"] = json!("test result: ok. 1 passed; 0 failed");
+    let mut fix = ok("f", "edit");
+    fix["message"]["content"] =
+        json!("Edits applied. Verification exit 0\ntest result: ok. 2 passed; 0 failed");
+    let a = audit(vec![
+        user("SECRET"),
+        call("p"),
+        pass,
+        user("SECRET 看得眼睛不舒服"),
+        call("f"),
+        fix,
+        state("1", "cancelled", 7),
+        user("继续"),
+        user("需求变了，改为 SECRET"),
+        user("新任务 SECRET"),
+        user("看不清"),
+        user("继续"),
+        call("other"),
+        ok("other", "edit"),
+    ]);
+    let f = &a["outcomes"]["feedback"];
+    assert_eq!(f[1]["category"], "readability");
+    assert_eq!(f[1]["prior_test_ok_ref"], 2);
+    assert_eq!(f[1]["relation"], "defect_rework_candidate");
+    assert_eq!(f[1]["edit_ref"], 4);
+    assert_eq!(f[1]["retest_ok_ref"], 4);
+    assert_eq!(f[2]["relation"], "interruption_resume");
+    assert_eq!(f[3]["relation"], "requirement_change");
+    assert!(f[5]["prior_test_ok_ref"].is_null());
+    assert!(f[5]["edit_ref"].is_null());
+    assert_ne!(f[6]["relation"], "interruption_resume");
+}
+#[test]
 fn recovery_and_feedback_are_redacted() {
     let user = |s: &str| json!({"type":"message","message":{"role":"user","content":s}});
     let mut rows = vec![user("SECRET"), user("SECRET 看得眼睛不舒服")];
