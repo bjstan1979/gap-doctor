@@ -37,7 +37,7 @@ fn clean(s: &str) -> String {
         .filter(|c| !c.is_control() || *c == '\n')
         .collect()
 }
-fn describe(v: &Value) -> String {
+pub fn describe(v: &Value, timeline: bool) -> String {
     let overview = &v["overview"];
     let mut text = format!(
         "{} sessions   ·   {} events\n",
@@ -64,25 +64,70 @@ fn describe(v: &Value) -> String {
                 ""
             },
             s["requests"],
-            s["tool_calls"],
+            s.get("observed_tools").unwrap_or(&s["tool_calls"]),
             s["errors"],
             s["input"],
             s["output"],
             rate
         );
-    }
-    text += "\nLocal observations\n";
-    if let Some(groups) = overview["groups"].as_array() {
-        if groups.is_empty() {
-            text += "No recorded anomalies. Task correctness unknown.\n"
-        }
-        for g in groups {
+        if let Some(t) = s.get("trace") {
             text += &format!(
-                "{}   ×{}   refs {}\n",
-                g["symptom"].as_str().unwrap_or("?"),
-                g["observations"],
-                g["refs"]
-            )
+                "编辑错误 {}/{} · 压缩 {} · 遥测 {}/{} 轮\n",
+                s["edit_errors"],
+                s["tools"]["edit"].as_u64().unwrap_or(0),
+                s["compactions"],
+                s["measured_turns"],
+                s["turns"]
+            );
+            if t["main"] == 0 {
+                text += "无主请求追踪，无法核实缓存覆盖率。\n";
+            } else {
+                let pct = t["reported_pct"]
+                    .as_f64()
+                    .map_or("未知".to_string(), |x| format!("{x:.2}%"));
+                text += &format!(
+                    "主请求缓存 {pct}（有效上报 {}/{}）· 摘要 {} · 重试 {} · P95 {} ms\n可比前缀：稳定 {} / 变化 {}\n",
+                    t["reported"],
+                    t["main"],
+                    t["summaries"],
+                    t["retries"],
+                    t["p95_ms"],
+                    t["stable_prefix"],
+                    t["changed_prefix"]
+                );
+            }
+        }
+    }
+    if let Some(findings) = v["diagnosis"].as_array() {
+        text += "\n本地诊断 · 仅反映日志，不代表任务验收\n";
+        if findings.is_empty() {
+            text += "未命中现有诊断规则。\n";
+        }
+        for f in findings {
+            text += &format!(
+                "#{} [{}] {} ×{} refs {}\n{}\n",
+                f["session"],
+                f["level"].as_str().unwrap_or(""),
+                f["code"].as_str().unwrap_or(""),
+                f["count"],
+                f["refs"],
+                f["next"].as_str().unwrap_or("")
+            );
+        }
+    } else {
+        text += "\nLocal observations\n";
+        if let Some(groups) = overview["groups"].as_array() {
+            if groups.is_empty() {
+                text += "No recorded anomalies. Task correctness unknown.\n"
+            }
+            for g in groups {
+                text += &format!(
+                    "{}   ×{}   refs {}\n",
+                    g["symptom"].as_str().unwrap_or("?"),
+                    g["observations"],
+                    g["refs"]
+                )
+            }
         }
     }
     if let Some(s) = v["review"]["diagnosis"].as_str() {
@@ -91,7 +136,7 @@ fn describe(v: &Value) -> String {
     if let Some(s) = v["review_error"].as_str() {
         text += &format!("\nReview unavailable   {s}")
     }
-    if let Some(rows) = v["timeline"].as_array() {
+    if timeline && let Some(rows) = v["timeline"].as_array() {
         text += "\nEvidence\n";
         for r in rows.iter().take(300) {
             text += &format!(
@@ -117,10 +162,13 @@ impl View {
             return;
         };
         let result = match self.page {
-            Page::Sessions => {
-                load(&self.files[i..=i]).map(|d| describe(&json!({"overview":d.overview()})))
-            }
-            Page::Reports => app.report(item).map(|v| describe(&v)),
+            Page::Sessions => load(&self.files[i..=i]).map(|d| {
+                describe(
+                    &json!({"overview":d.overview(),"diagnosis":diagnosis::findings(&d)}),
+                    false,
+                )
+            }),
+            Page::Reports => app.report(item).map(|v| describe(&v, true)),
             Page::Models => Ok(format!(
                 "Press Enter to use {} for future reviews.\nYour main agent is unchanged.",
                 clean(item)
@@ -303,7 +351,7 @@ pub fn run(app: App) -> Result<()> {
                         let _ = tx.send(
                             load(&files)
                                 .and_then(|d| app.save(&d, review, ""))
-                                .map(|v| Reply::Report(describe(&v))),
+                                .map(|v| Reply::Report(describe(&v, true))),
                         );
                     });
                 }

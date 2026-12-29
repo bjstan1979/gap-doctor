@@ -1,3 +1,4 @@
+mod diagnosis;
 mod evidence;
 mod journal;
 mod tui;
@@ -36,6 +37,9 @@ enum Action {
         last: Option<usize>,
         #[arg(long)]
         review: bool,
+        /// Print a concise local diagnosis instead of the full JSON timeline
+        #[arg(long)]
+        summary: bool,
         /// Include this question verbatim in the model request
         #[arg(long, requires = "review")]
         ask: Option<String>,
@@ -45,7 +49,13 @@ enum Action {
     /// Query connected models via the Gap CLI
     Models,
     /// List saved reports or print one by ID
-    Reports { id: Option<String> },
+    Reports {
+        id: Option<String>,
+        #[arg(long, requires = "id")]
+        event: Option<usize>,
+    },
+    /// Compare two saved single-session reports locally (baseline, candidate)
+    Compare { baseline: String, candidate: String },
 }
 
 #[derive(Clone)]
@@ -213,7 +223,7 @@ impl App {
         let dir = self.reports();
         fs::create_dir_all(&dir)?;
         let id = Uuid::now_v7().to_string();
-        let mut report = json!({"id":id,"overview":data.overview(),"timeline":data.rows});
+        let mut report = json!({"schema":2,"id":id,"overview":data.overview(),"timeline":data.rows,"diagnosis":diagnosis::findings(data)});
         let mut failure = None;
         if review {
             match self.review(data, question) {
@@ -303,9 +313,31 @@ fn main() -> Result<()> {
                 println!("{m}")
             }
         }
-        Some(Action::Reports { id }) => {
+        Some(Action::Compare {
+            baseline,
+            candidate,
+        }) => println!(
+            "{}",
+            serde_json::to_string_pretty(&diagnosis::compare(
+                &app.report(&baseline)?,
+                &app.report(&candidate)?
+            )?)?
+        ),
+        Some(Action::Reports { id, event }) => {
             if let Some(id) = id {
-                println!("{}", app.report(&id)?)
+                let v = app.report(&id)?;
+                if let Some(n) = event {
+                    let rows = v["timeline"].as_array().context("no timeline")?;
+                    ensure!(n > 0 && n <= rows.len(), "event ref out of range");
+                    let row = &rows[n - 1];
+                    let around = rows[n.saturating_sub(3)..(n + 2).min(rows.len())]
+                        .iter()
+                        .filter(|r| r["session"] == row["session"])
+                        .collect::<Vec<_>>();
+                    println!("{}", json!({"event":row,"context":around}));
+                } else {
+                    println!("{v}")
+                }
             } else {
                 for id in app.reports_list()? {
                     println!("{id}")
@@ -316,6 +348,7 @@ fn main() -> Result<()> {
             session,
             last,
             review,
+            summary,
             ask,
         }) => {
             let mut files = journal::list(&app.gap)?;
@@ -327,10 +360,12 @@ fn main() -> Result<()> {
                 ensure!((1..=50).contains(&n), "--last must be 1..50");
                 files.truncate(n)
             }
-            println!(
-                "{}",
-                app.save(&load(&files)?, review, ask.as_deref().unwrap_or(""))?
-            )
+            let report = app.save(&load(&files)?, review, ask.as_deref().unwrap_or(""))?;
+            if summary {
+                println!("{}", tui::describe(&report, false));
+            } else {
+                println!("{report}");
+            }
         }
     }
     Ok(())

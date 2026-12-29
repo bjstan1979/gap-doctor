@@ -86,7 +86,11 @@ pub fn read(path: &Path) -> Result<(Vec<Entry>, bool)> {
         }
         let e: Entry = match serde_json::from_slice(line) {
             Ok(e) => e,
-            Err(_) if !line.ends_with(b"\n") && serde_json::from_slice::<Value>(line).is_err() => {
+            Err(_)
+                if !line.ends_with(b"\n")
+                    && serde_json::from_slice::<serde::de::IgnoredAny>(line)
+                        .is_err_and(|e| e.is_eof()) =>
+            {
                 torn = true;
                 break;
             }

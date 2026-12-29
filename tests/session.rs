@@ -11,6 +11,98 @@ fn run(root: &std::path::Path, args: &[&str], ok: bool) -> String {
     assert_eq!(output.status.success(), ok, "{:?}", output);
     String::from_utf8(output.stdout).unwrap()
 }
+fn fixture(rows: Vec<Value>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join(".gap-harness/sessions/work");
+    fs::create_dir_all(&p).unwrap();
+    let raw = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut r)| {
+            r["id"] = json!(format!("e_{}", i + 1));
+            format!("{r}\n")
+        })
+        .collect::<String>();
+    fs::write(p.join("t.jsonl"), raw).unwrap();
+    dir
+}
+fn call(id: &str) -> Value {
+    json!({"type":"message","message":{"role":"assistant","tool_calls":[{"id":id,"arguments":"SECRET"}]}})
+}
+fn error(id: &str, text: &str) -> Value {
+    json!({"type":"message","message":{"role":"tool","tool_call_id":id,"tool_name":"edit","content":text,"is_error":true}})
+}
+#[test]
+fn edit_outcomes_and_pairs() {
+    let d = fixture(vec![
+        call("a"),
+        error("a", "Edits applied. Verification failed SECRET"),
+        call("b"),
+        error(
+            "b",
+            "[edit draft SECRET] Nothing written. Unread or truncated lines",
+        ),
+        call("c"),
+        error(
+            "c",
+            "Interrupted: outcome unknown. Inspect state before any retry.",
+        ),
+        call("d"),
+    ]);
+    let out = run(d.path(), &["audit"], true);
+    assert!(!out.contains("SECRET"));
+    let v: Value = serde_json::from_str(&out).unwrap();
+    for code in [
+        "edit_applied_verify_failed",
+        "edit_unread",
+        "same_args_after_error",
+        "outcome_unknown",
+        "pending",
+    ] {
+        assert!(out.contains(code), "{code}");
+    }
+    assert_eq!(v["overview"]["sessions"][0]["pending_refs"], json!([7]));
+    let id = v["id"].as_str().unwrap();
+    let event = run(d.path(), &["reports", id, "--event", "4"], true);
+    let event: Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(event["event"]["call_ref"], 3);
+    run(d.path(), &["reports", id, "--event", "0"], false);
+    assert!(run(d.path(), &["audit", "--summary"], true).contains("编辑已生效"));
+}
+#[test]
+fn trace_coverage_and_delta() {
+    let d = fixture(vec![
+        json!({"type":"run","model":"SECRET","provider":"SECRET","status":"completed","telemetry":{"total_requests":4,"cache_trace":[
+ {"actor":"root","input":100,"cached":0,"elapsed_ms":3},{"actor":"root","input":300,"cached":200,"elapsed_ms":80,"retries":2,"previous_messages":1,"common_messages":1,"changes":[]},{"actor":"root","input":400,"cached":null},{"actor":"root","input":5,"cached":6},{"actor":"root","changes":["summary"],"input":100,"cached":100},{"actor":"SECRET","input":100,"cached":100}]}}),
+    ]);
+    let out = run(d.path(), &["audit"], true);
+    assert!(!out.contains("SECRET"));
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let s = &v["overview"]["sessions"][0];
+    assert!(s["input"].is_null());
+    assert_eq!(s["cache_complete"], false);
+    let t = &s["trace"];
+    assert_eq!(t["main"], 4);
+    assert_eq!(t["reported"], 2);
+    assert_eq!(t["reported_pct"], 50.);
+    assert_eq!(t["invalid"], 1);
+    assert_eq!(t["p95_ms"], 80);
+    assert_eq!(t["stable_prefix"], 1);
+    assert_eq!(t["retries"], 2);
+    let id = v["id"].as_str().unwrap();
+    let cmp: Value = serde_json::from_str(&run(d.path(), &["compare", id, id], true)).unwrap();
+    assert_eq!(cmp["metrics"]["/requests"]["delta"], 0.);
+    assert!(cmp["metrics"]["/input"]["delta"].is_null());
+}
+#[test]
+fn reject_corruption_but_allow_incomplete_tail() {
+    let d = fixture(vec![]);
+    let p = d.path().join(".gap-harness/sessions/work/t.jsonl");
+    fs::write(&p, "{bad").unwrap();
+    run(d.path(), &["audit"], false);
+    fs::write(&p, "{\"id\":").unwrap();
+    assert!(run(d.path(), &["audit"], true).contains("\"torn\":true"));
+}
 #[test]
 fn private_read_only_replay_and_consistency() {
     let dir = tempfile::tempdir().unwrap();

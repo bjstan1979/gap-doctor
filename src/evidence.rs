@@ -42,8 +42,10 @@ impl Evidence {
         let mut model = 0;
         let mut turns = 0;
         let mut totals = [0u64; 5];
+        let mut samples = [0usize; 5];
         let mut measured = 0;
-        let mut cache_samples = 0;
+        let mut trace = diagnosis::Trace::default();
+        let mut collisions = 0usize;
         let mut missing = 0;
         let start = self.rows.len();
         for (n, e) in entries.iter().enumerate() {
@@ -74,9 +76,7 @@ impl Evidence {
                     let mut row = json!({"type":"end","status":s,"model":model});
                     if let Some(v) = telemetry {
                         measured += 1;
-                        if v["total_cached_tokens"].is_u64() && v["total_input_tokens"].is_u64() {
-                            cache_samples += 1;
-                        }
+                        trace.collect(v, self.rows.len() + 1);
                         for (i, k) in [
                             "total_requests",
                             "total_input_tokens",
@@ -88,6 +88,7 @@ impl Evidence {
                         .enumerate()
                         {
                             if let Some(num) = v[k].as_u64() {
+                                samples[i] += 1;
                                 totals[i] = totals[i].saturating_add(num);
                                 row[k] = json!(num);
                             }
@@ -123,7 +124,19 @@ impl Evidence {
                         },
                 } => {
                     for c in tool_calls {
-                        calls.insert(c.id.as_str(), (args.get(&c.arguments), c.arguments.len()));
+                        if calls
+                            .insert(
+                                c.id.as_str(),
+                                (
+                                    args.get(&c.arguments),
+                                    c.arguments.len(),
+                                    self.rows.len() + 1,
+                                ),
+                            )
+                            .is_some()
+                        {
+                            collisions += 1;
+                        }
                     }
                     json!({"type":"assistant","calls":tool_calls.len(),"bytes":content.len()})
                 }
@@ -142,7 +155,8 @@ impl Evidence {
                     *counts.entry(tool).or_insert(0usize) += 1;
                     let mut r =
                         json!({"type":"tool","tool":tool,"error":is_error,"bytes":content.len()});
-                    if let Some((group, size)) = calls.remove(tool_call_id.as_str()) {
+                    if let Some((group, size, origin)) = calls.remove(tool_call_id.as_str()) {
+                        r["call_ref"] = json!(origin);
                         r["args_group"] = json!(group);
                         r["args_bytes"] = json!(size);
                     } else {
@@ -158,8 +172,8 @@ impl Evidence {
                     {
                         r["symptom"] = json!("shell_launch");
                     }
-                    if tool == "edit" && *is_error && content.starts_with("[edit draft ") {
-                        r["symptom"] = json!("edit_preflight");
+                    if *is_error && let Some(code) = diagnosis::classify(tool, content) {
+                        r["symptom"] = json!(code);
                     }
                     if tool == "bg_task"
                         && content.len() <= 256 * 1024
@@ -232,7 +246,29 @@ impl Evidence {
             }
             self.rows.push(row);
         }
-        self.sessions.push(json!({"session":sid,"model":model,"turns":turns,"measured_turns":measured,"status":status,"cache_complete":turns>0&&turns==cache_samples,"torn":torn,"tools":counts,"errors":failed,"unpaired":missing+calls.len(),"range":[start+1,self.rows.len()],"requests":totals[0],"input":totals[1],"output":totals[2],"cached":totals[3],"tool_calls":totals[4]}));
+        let rows = &self.rows[start..];
+        let mut pending = calls.values().map(|v| v.2).collect::<Vec<_>>();
+        pending.sort_unstable();
+        pending.truncate(10);
+        let mut session = json!({"session":sid,"model":model,"turns":turns,"measured_turns":measured,"status":status,"cache_complete":turns>0 && measured==turns && trace.complete(&totals),"torn":torn,"tools":counts,"errors":failed,"unpaired":missing+calls.len()+collisions,"pending":calls.len(),"pending_refs":pending,"duplicate_ids":collisions,"range":[start+1,self.rows.len()],"requests":totals[0],"input":totals[1],"output":totals[2],"cached":totals[3],"tool_calls":totals[4]});
+        for (i, name) in ["requests", "input", "output", "cached", "tool_calls"]
+            .iter()
+            .enumerate()
+        {
+            if turns == 0 || samples[i] != turns {
+                session[*name] = Value::Null;
+                session["cache_complete"] = json!(false);
+            }
+        }
+        session["trace"] = trace.report();
+        session["observed_tools"] = json!(rows.iter().filter(|r| r["type"] == "tool").count());
+        session["compactions"] = json!(rows.iter().filter(|r| r["type"] == "compaction").count());
+        session["edit_errors"] = json!(
+            rows.iter()
+                .filter(|r| r["tool"] == "edit" && r["error"] == true)
+                .count()
+        );
+        self.sessions.push(session);
         Ok(())
     }
 
@@ -255,6 +291,16 @@ impl Evidence {
             if a <= b {
                 refs.insert(a);
                 refs.insert(b);
+            }
+        }
+        for s in &self.sessions {
+            for id in s["pending_refs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+            {
+                refs.insert(id as usize);
             }
         }
         let mut left = 48_000;
