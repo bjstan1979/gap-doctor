@@ -8,7 +8,101 @@ use ratatui::{
     prelude::*,
     widgets::{Block, List, ListState, Paragraph, Wrap},
 };
-use std::{io, sync::mpsc, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub(crate) struct ReviewControl {
+    pub route: String,
+    state: Arc<AtomicU8>,
+}
+impl ReviewControl {
+    fn cancel(&self) -> bool {
+        self.state
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+    pub fn cancelled(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == 1
+    }
+    pub fn begin_commit(&self) -> Result<()> {
+        ensure!(
+            self.state
+                .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok(),
+            "审核已取消"
+        );
+        Ok(())
+    }
+}
+struct ReviewJob {
+    files: Vec<PathBuf>,
+    source: PathBuf,
+    control: ReviewControl,
+    started: Instant,
+    worker: std::thread::JoinHandle<Result<Value>>,
+    export: bool,
+}
+#[derive(Default)]
+struct Jobs(Vec<ReviewJob>);
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        for j in &self.0 {
+            j.control.cancel();
+        }
+        for j in self.0.drain(..) {
+            let _ = j.worker.join();
+        }
+    }
+}
+impl Jobs {
+    fn find(&self, p: &Path) -> Option<&ReviewJob> {
+        self.0.iter().find(|j| j.files.iter().any(|f| f == p))
+    }
+    fn start(
+        &mut self,
+        mut app: App,
+        source: PathBuf,
+        files: Vec<PathBuf>,
+        incremental: bool,
+        export: bool,
+    ) -> Result<()> {
+        ensure!(
+            !files.iter().any(|p| self.find(p).is_some()),
+            "该会话正在审核，请勿重复提交"
+        );
+        ensure!(
+            self.0.len() < 2,
+            "已有 2 个审核任务，请等待或按 x 取消选中任务"
+        );
+        let control = ReviewControl {
+            route: app.route()?.context("请先按 m 选择模型")?,
+            state: Arc::default(),
+        };
+        app.review_task = Some(control.clone());
+        let inputs = files.clone();
+        let worker = std::thread::Builder::new().spawn(move || {
+            let d = load(&inputs)?;
+            app.save_mode(&d, true, "", incremental.then_some(inputs[0].as_path()))
+        })?;
+        self.0.push(ReviewJob {
+            source,
+            files,
+            control,
+            started: Instant::now(),
+            worker,
+            export,
+        });
+        Ok(())
+    }
+}
 
 struct Screen;
 impl Drop for Screen {
@@ -401,7 +495,7 @@ impl View {
         self.select(app, 0);
         Ok(())
     }
-    fn draw(&mut self, f: &mut Frame, busy: Option<&str>) {
+    fn draw(&mut self, f: &mut Frame, busy: Option<&str>, jobs: &Jobs) {
         let width = usize::from(f.area().width.max(1));
         let rows = self
             .notice
@@ -420,7 +514,15 @@ impl View {
                 std::iter::once(Line::from(vec![
                     " GAP DOCTOR  ".cyan().bold(),
                     clean(&self.model).gray(),
-                    busy.unwrap_or("   ·   Local").yellow(),
+                    busy.map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if jobs.0.is_empty() {
+                                "   ·   本地".into()
+                            } else {
+                                format!("   审核中 {}/2 · x 取消", jobs.0.len())
+                            }
+                        })
+                        .yellow(),
                 ]))
                 .chain(self.notice.lines().map(|s| {
                     Line::raw(s)
@@ -444,7 +546,24 @@ impl View {
             Page::Models => " Models ",
         };
         f.render_stateful_widget(
-            List::new(self.labels.iter().map(|s| {
+            List::new(self.labels.iter().enumerate().map(|(i, s)| {
+                let active;
+                let s = if self.page == Page::Sessions
+                    && let Some(j) = jobs.find(&self.files[i])
+                {
+                    active = format!(
+                        "{} {}s · {s}",
+                        if j.control.cancelled() {
+                            "取消中"
+                        } else {
+                            "审核中"
+                        },
+                        j.started.elapsed().as_secs()
+                    );
+                    &active
+                } else {
+                    s
+                };
                 let mut parts = s.lines();
                 let mut title = String::new();
                 let limit = left.width.saturating_sub(5) as usize;
@@ -517,14 +636,85 @@ pub fn run(app: App) -> Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (tx, rx) = mpsc::channel::<Result<Reply>>();
     let mut busy = None;
+    let mut navigated = false;
     let mut choosing = false;
+    let mut jobs = Jobs::default();
+    let mut last_press: Option<(PathBuf, Instant)> = None;
     loop {
-        if let Ok(reply) = rx.try_recv() {
-            busy = None;
-            view.scroll = 0;
+        let mut completed = None;
+        if !choosing && let Some(index) = jobs.0.iter().position(|j| j.worker.is_finished()) {
+            let job = jobs.0.remove(index);
+            let active = job.files.contains(&job.source)
+                && view.page == Page::Sessions
+                && view.state.selected().and_then(|i| view.files.get(i)) == Some(&job.source);
+            let title = session_label(&job.source, false)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(16)
+                .collect::<String>();
+            let result = job
+                .worker
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("审核线程异常退出")));
+            if job.control.cancelled() {
+                view.notice = format!(" 已取消审核 · {title}");
+            } else if active {
+                completed = Some(result.map(|v| Reply::Report(v, job.export)));
+            } else {
+                match result {
+                    Ok(v) => {
+                        view.reviews = app.reviews()?;
+                        if view.page == Page::Sessions {
+                            for (i, path) in view.files.iter().enumerate() {
+                                if job.files.contains(path) {
+                                    view.labels[i] = session_label(
+                                        path,
+                                        view.reviews.contains_key(&store::key(path)),
+                                    );
+                                }
+                            }
+                        }
+                        view.notice = format!(" ✓ 审核完成 · {title} · h 查看历史");
+                        if job.export {
+                            view.notice =
+                                match app.export(v["id"].as_str().unwrap_or_default(), None, false)
+                                {
+                                    Ok(p) => format!(" ✓ 已导出 {title}\n {}", p.display()),
+                                    Err(e) => format!("导出失败：{e}"),
+                                };
+                        }
+                    }
+                    Err(e) => view.notice = clean(&format!(" 审核失败 · {title} · {e:#}")),
+                }
+            }
+        }
+        let background = completed.is_none() && navigated;
+        if !choosing
+            && let Some(reply) = completed.or_else(|| {
+                let r = rx.try_recv().ok()?;
+                busy = None;
+                Some(r)
+            })
+        {
             match reply {
+                Ok(Reply::Models(_)) if background => {
+                    view.notice = " 已切换页面，按 m 重新选择模型".into()
+                }
+                Ok(Reply::Report(v, export)) if background => {
+                    view.notice = if export {
+                        match app.export(v["id"].as_str().unwrap_or_default(), None, false) {
+                            Ok(p) => format!(" ✓ 已导出 {}", p.display()),
+                            Err(e) => format!("导出失败：{e}"),
+                        }
+                    } else {
+                        " ✓ 本地报告已存入历史".into()
+                    };
+                }
                 Ok(Reply::Models(m)) => view.show(&app, Page::Models, m)?,
                 Ok(Reply::Report(v, export_after_save)) => {
+                    view.scroll = 0;
                     view.reviews = app.reviews()?;
                     view.labels = view
                         .files
@@ -548,17 +738,20 @@ pub fn run(app: App) -> Result<()> {
                         view.export(&app);
                     }
                 }
-                Err(e) => view.body = clean(&format!("{e:#}")).into(),
+                Err(e) => view.notice = clean(&format!("{e:#}")),
             }
         }
-        terminal.draw(|f| view.draw(f, busy))?;
+        terminal.draw(|f| view.draw(f, busy, &jobs))?;
         if !event::poll(Duration::from_millis(200))? {
             continue;
         }
         let Event::Key(key) = event::read()? else {
             continue;
         };
-        if key.kind == KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release
+            || key.kind == KeyEventKind::Repeat
+                && matches!(key.code, K::Char('a' | 'A' | 'g' | 'x'))
+        {
             continue;
         }
         if key.code == K::Char('q')
@@ -566,8 +759,13 @@ pub fn run(app: App) -> Result<()> {
         {
             break;
         }
-        if busy.is_some() {
-            continue;
+        if busy.is_some()
+            && matches!(
+                key.code,
+                K::Up | K::Down | K::Esc | K::Char('j' | 'k' | 'r' | 'h' | 'v')
+            )
+        {
+            navigated = true;
         }
         if !matches!(key.code, K::PageDown | K::PageUp) {
             view.notice.clear();
@@ -633,7 +831,20 @@ pub fn run(app: App) -> Result<()> {
                     view.model = view.items[i].clone();
                     view.show(&app, Page::Sessions, vec![])?
                 }
+                K::Char('x') if view.page == Page::Sessions && !view.files.is_empty() => {
+                    view.notice = match jobs.find(&view.files[i]) {
+                        None => " 当前会话没有进行中的审核",
+                        Some(j) if j.control.cancel() => " 正在取消审核…",
+                        Some(_) => " 审核正在结束",
+                    }
+                    .into();
+                }
                 K::Char('m') => {
+                    if busy.is_some() {
+                        view.notice = " 正在处理其他本地操作，请稍后重试".into();
+                        return Ok(());
+                    }
+                    navigated = false;
                     let app = app.clone();
                     let tx = tx.clone();
                     busy = Some("   Loading models…");
@@ -661,11 +872,36 @@ pub fn run(app: App) -> Result<()> {
                     } else {
                         vec![view.files[i].clone()]
                     };
+                    if review {
+                        let p = &view.files[i];
+                        let rapid = last_press.as_ref().is_some_and(|(prev, t)| {
+                            prev == p && t.elapsed() < Duration::from_millis(700)
+                        });
+                        last_press = Some((p.clone(), Instant::now()));
+                        if rapid && !auto_export {
+                            view.notice = " 已忽略连续按键，请勿重复提交".into();
+                            return Ok(());
+                        }
+                        match jobs.start(
+                            app.clone(),
+                            p.clone(),
+                            files,
+                            code == K::Char('a'),
+                            auto_export,
+                        ) {
+                            Ok(()) => view.notice = " 审核已启动 · 可切换会话，按 x 取消".into(),
+                            Err(e) => view.notice = clean(&format!(" {e}")),
+                        }
+                        return Ok(());
+                    }
+                    if busy.is_some() {
+                        view.notice = " 正在处理其他本地操作，请稍后重试".into();
+                        return Ok(());
+                    }
+                    navigated = false;
                     let app = app.clone();
                     let tx = tx.clone();
-                    busy = Some(if review {
-                        "   Reviewing…"
-                    } else if key.code == K::Enter {
+                    busy = Some(if code == K::Enter {
                         "   正在导出…"
                     } else {
                         "   正在保存…"
@@ -673,13 +909,7 @@ pub fn run(app: App) -> Result<()> {
                     std::thread::spawn(move || {
                         let _ = tx.send(
                             load(&files)
-                                .and_then(|d| {
-                                    if code == K::Char('a') {
-                                        app.save_mode(&d, true, "", Some(&files[0]))
-                                    } else {
-                                        app.save(&d, review, "")
-                                    }
-                                })
+                                .and_then(|d| app.save(&d, false, ""))
                                 .map(|v| Reply::Report(v, auto_export || code == K::Enter)),
                         );
                     });

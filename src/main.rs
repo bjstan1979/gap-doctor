@@ -91,6 +91,7 @@ struct App {
     gap: PathBuf,
     home: PathBuf,
     exe: PathBuf,
+    review_task: Option<tui::ReviewControl>,
 }
 fn absolute(p: PathBuf) -> Result<PathBuf> {
     Ok(std::path::absolute(p)?)
@@ -123,9 +124,17 @@ impl App {
             None if beside.join(name).is_file() => beside.join(name),
             None => PathBuf::from(name),
         };
-        Ok(Self { gap, home, exe })
+        Ok(Self {
+            gap,
+            home,
+            exe,
+            review_task: None,
+        })
     }
     fn route(&self) -> Result<Option<String>> {
+        if let Some(control) = &self.review_task {
+            return Ok(Some(control.route.clone()));
+        }
         let path = self.home.join("model.json");
         if path.try_exists()? {
             return Ok(Some(serde_json::from_slice(&fs::read(path)?)?));
@@ -197,6 +206,18 @@ impl App {
     fn review(&self, packet: Value, question: &str, route: String) -> Result<Value> {
         let (provider, model) = split(&route)?;
         let dir = tempfile::tempdir()?;
+        use std::io::{Read, Seek};
+        // File-backed stdio keeps cancellation independent of both pipe buffers.
+        let mut input = tempfile::tempfile()?;
+        let mut output = tempfile::tempfile()?;
+        let prompt = format!(
+            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。只回答调查报告，不使用工具。重点问题：{question}\n{}",
+            packet
+        );
+        input.write_all(prompt.as_bytes())?;
+        input.rewind()?;
+        let cancelled = || self.review_task.as_ref().is_some_and(|t| t.cancelled());
+        ensure!(!cancelled(), "审核已取消");
         let mut child = self
             .child(dir.path())
             .args([
@@ -213,28 +234,32 @@ impl App {
                 "-p",
                 "-",
             ])
-            .stdin(Stdio::piped())
+            .stdin(input)
+            .stdout(output.try_clone()?)
             .spawn()
             .context("cannot launch gap-harness")?;
-        let prompt = format!(
-            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。只回答调查报告，不使用工具。重点问题：{question}\n{}",
-            packet
-        );
-        let written = child
-            .stdin
-            .take()
-            .context("missing stdin")?
-            .write_all(prompt.as_bytes());
-        let out = child.wait_with_output()?;
-        written?;
-        let text = String::from_utf8(out.stdout)?;
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if cancelled() || started.elapsed().as_secs() >= 190 {
+                let _ = child.kill();
+                child.wait()?;
+                anyhow::bail!("审核已取消或超时")
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        output.rewind()?;
+        let mut text = String::new();
+        output.read_to_string(&mut text)?;
         let result: Value = serde_json::from_str(
             text.lines()
                 .last()
                 .context("no response, check gap-harness --no-tools support")?,
         )?;
         ensure!(
-            out.status.success()
+            status.success()
                 && result["status"] == "completed"
                 && result["text"]
                     .as_str()
@@ -266,6 +291,9 @@ impl App {
                     failure = Some(e)
                 }
             }
+        }
+        if let Some(control) = &self.review_task {
+            control.begin_commit()?;
         }
         store::insert(&mut db, &report, &data.sources)?;
         if let Some(err) = failure {
