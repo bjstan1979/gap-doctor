@@ -11,6 +11,17 @@ pub fn classify(tool: &str, text: &str) -> Option<&'static str> {
     if tool != "edit" {
         return None;
     }
+    if text.starts_with("Invalid edit retry: No matching current edit draft") {
+        return Some("edit_invalid_draft");
+    }
+    if text.starts_with("Invalid edit retry: Unknown correction field .newText")
+        || (text.starts_with("[edit draft ") && text.contains("unknown field `.newText`"))
+    {
+        return Some("edit_dot_new_text");
+    }
+    if text.starts_with("[edit draft ") && text.contains("Overlapping edits at lines") {
+        return Some("edit_overlap");
+    }
     Some(if text.starts_with("Edits applied. Verification failed") {
         "edit_applied_verify_failed"
     } else if text.starts_with("Error: duplicate path in edit.files:") {
@@ -144,6 +155,21 @@ fn advice(code: &str) -> (&'static str, &'static str) {
         "edit_noop" => ("review", "编辑无实质变化。确认目标内容是否已存在。"),
         "edit_duplicate_path" => ("review", "批次路径重复。合并同一文件的编辑。"),
         "edit_preflight" => ("review", "草稿预检异常。核对原始参数与读取范围。"),
+        "edit_dot_new_text" => (
+            "check",
+            "字段 .newText 非法，应为 newText。检查原始编辑及修正参数。",
+        ),
+        "edit_invalid_draft" => ("review", "草稿不匹配，核对最新未提交的草稿。"),
+        "edit_overlap" => ("review", "编辑范围重叠，合并或缩小替换范围。"),
+        "verification_conflict" => (
+            "check",
+            "工具未报错但输出含失败信号，检查管道退出状态并独立重跑。",
+        ),
+        "export_check_failed" => (
+            "review",
+            "有导出成功提示，但后续文件查找报错。核对验证路径。",
+        ),
+        "background_failed" => ("check", "后台通知报告异常终态或非零退出。"),
         "edit_unknown" => ("check", "编辑错误未分类。先核对逐文件写入结果。"),
         "same_args_after_error" => (
             "review",

@@ -73,7 +73,9 @@ impl App {
                         .as_array()
                         .is_some_and(|s| s.len() == 1)
                 {
-                    if digest == &data.sources[0].1 {
+                    if digest == &data.sources[0].1
+                        && old["timeline"].as_array() == Some(&data.rows)
+                    {
                         return Ok(Outcome::Cached(old));
                     }
                     if review["reusable"] == true

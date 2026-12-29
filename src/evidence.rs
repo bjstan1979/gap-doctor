@@ -40,6 +40,7 @@ impl Evidence {
         let mut calls = HashMap::new();
         let mut args = Aliases::default();
         let mut jobs = HashMap::<String, usize>::new();
+        let mut tracker = signals::Tracker::default();
         let mut failed = 0;
         let mut counts = BTreeMap::new();
         let mut status = None;
@@ -74,6 +75,7 @@ impl Evidence {
                         })
                         + 1;
                     if *s == RunStatus::Running {
+                        tracker = signals::Tracker::default();
                         observed = 0;
                         continue;
                     }
@@ -136,6 +138,7 @@ impl Evidence {
                                     args.get(&c.arguments),
                                     c.arguments.len(),
                                     self.rows.len() + 1,
+                                    c,
                                 ),
                             )
                             .is_some()
@@ -160,7 +163,8 @@ impl Evidence {
                     *counts.entry(tool).or_insert(0usize) += 1;
                     let mut r =
                         json!({"type":"tool","tool":tool,"error":is_error,"bytes":content.len()});
-                    if let Some((group, size, origin)) = calls.remove(tool_call_id.as_str()) {
+                    if let Some((group, size, origin, c)) = calls.remove(tool_call_id.as_str()) {
+                        tracker.inspect(c, content, self.rows.len() + 1, &mut r);
                         r["call_ref"] = json!(origin);
                         r["args_group"] = json!(group);
                         r["args_bytes"] = json!(size);
@@ -227,6 +231,14 @@ impl Evidence {
                         r["jobs"] = json!(states);
                     }
                     r
+                }
+                SessionPayload::Message {
+                    message: ChatMessage::User { content },
+                } => {
+                    let Some(note) = signals::notice(content, &jobs) else {
+                        continue;
+                    };
+                    note
                 }
                 SessionPayload::Compaction { .. } => json!({"type":"compaction"}),
                 SessionPayload::AutoVerify { is_error, .. } => {
@@ -312,6 +324,17 @@ impl Evidence {
             {
                 refs.insert(id as usize);
             }
+        }
+        for r in self
+            .rows
+            .iter()
+            .skip(skip)
+            .filter(|r| {
+                r["jobs"].is_array() || r["signals"].is_object() || r["follow_up"].is_number()
+            })
+            .take(80)
+        {
+            refs.insert(r["ref"].as_u64().unwrap() as usize);
         }
         refs.retain(|i| *i > skip);
         let mut left = 48_000;

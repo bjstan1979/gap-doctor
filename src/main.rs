@@ -6,6 +6,7 @@ mod incremental;
 mod journal;
 mod markdown;
 mod monitor;
+mod signals;
 mod store;
 mod tui;
 
@@ -211,7 +212,7 @@ impl App {
         let mut input = tempfile::tempfile()?;
         let mut output = tempfile::tempfile()?;
         let prompt = format!(
-            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。只回答调查报告，不使用工具。重点问题：{question}\n{}",
+            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。signals 仅为输出特征，follow_up 为同目标后续操作，不证明已修复；background_notice 来自日志通知，verification_conflict 需复核。只回答调查报告，不使用工具。重点问题：{question}\n{}",
             packet
         );
         input.write_all(prompt.as_bytes())?;

@@ -234,6 +234,9 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
             P::Message {
                 message: M::User { content },
             } => {
+                if row["type"] == "background_notice" {
+                    continue;
+                }
                 request = Some((i, content.as_str()));
                 if !content.trim().is_empty() {
                     user_rows.push((i, content.as_str()));
@@ -314,7 +317,7 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
                     bytes = bytes.saturating_add(row["bytes"].as_u64().unwrap_or(0));
                     repeated.push(json!({"from":p,"to":id,"step":origin,"kind":k,"tool":tool}));
                     if k != "same_args" {
-                        corrections.push(json!({"error_ref":p,"step":origin,"result_ref":id,"link":k,"outcome":if unknown{"unknown"}else if row["symptom"]=="edit_applied_verify_failed"{"applied_verify_failed"}else if failed{"error"}else{"ok"}}));
+                        corrections.push(json!({"error_ref":p,"step":origin,"result_ref":id,"link":k,"outcome":if unknown{"unknown"}else if row["symptom"]=="verification_conflict"{"conflicting_evidence"}else if row["symptom"]=="edit_applied_verify_failed"{"applied_verify_failed"}else if failed{"error"}else{"ok"}}));
                     }
                 }
                 if matches!(
@@ -435,7 +438,7 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
     let costs = summarize_cost(&steps, &marked);
     let attributed = steps.iter().filter(|s| s.get("usage").is_some()).count();
     Ok(
-        json!({"steps":steps,"attributed":attributed,"corrections":corrections,"repeats":repeated,"repeat_cost":costs,"repeat_result_bytes":bytes,"recoveries":recoveries,"budget_snapshots":snapshots,"budget_alerts":checks,"effect_alerts":effects,"compactions":packs,"resources":{"committed_bytes":entries.last().map_or(0,|e|e.end_offset),"records":entries.len(),"doctor_parse_us":parse_us,"growth":growth}}),
+        json!({"signals":rows.iter().filter(|r|r["jobs"].is_array() || r["signals"].is_object() || r["follow_up"].is_number()).map(|r|json!({"ref":r["ref"],"sequence":r["sequence"],"jobs":r["jobs"],"signals":r["signals"],"follow_up":r["follow_up"],"error":r["error"],"symptom":r["symptom"]})).collect::<Vec<_>>(),"steps":steps,"attributed":attributed,"corrections":corrections,"repeats":repeated,"repeat_cost":costs,"repeat_result_bytes":bytes,"recoveries":recoveries,"budget_snapshots":snapshots,"budget_alerts":checks,"effect_alerts":effects,"compactions":packs,"resources":{"committed_bytes":entries.last().map_or(0,|e|e.end_offset),"records":entries.len(),"doctor_parse_us":parse_us,"growth":growth}}),
     )
 }
 
@@ -473,13 +476,37 @@ pub fn summary(i: usize, a: &Value) -> String {
             c["view_errors"]
         );
     }
+    if let Some(events) = a["signals"].as_array().filter(|v| !v.is_empty()) {
+        text += "输出与后续操作（仅为证据，不代表验收通过）\n";
+        for e in events.iter().rev().take(24).rev() {
+            let id = &e["ref"];
+            for job in e["jobs"].as_array().into_iter().flatten() {
+                text += &format!(
+                    "ref {id} · 后台 #{} {} exit={} signal={}\n",
+                    job["job"],
+                    job["state"].as_str().unwrap_or("?"),
+                    job["exit"],
+                    job["signal"]
+                );
+            }
+            if let Some(prev) = e["follow_up"].as_u64() {
+                text += &format!(
+                    "ref {prev} → {id} · 同路径再编辑，工具报错={}\n",
+                    e["error"]
+                );
+            }
+            if e["signals"].is_object() {
+                text += &format!("ref {id} · {}\n", e["signals"]);
+            }
+        }
+    }
     for k in [
         "effect_alerts",
         "budget_alerts",
         "recoveries",
         "corrections",
     ] {
-        for f in a[k].as_array().into_iter().flatten().take(4) {
+        for f in a[k].as_array().into_iter().flatten().take(12) {
             text += &format!("{k}: {f}\n");
         }
     }

@@ -244,6 +244,91 @@ fn sqlite_only_and_legacy_import() {
         1
     );
 }
+#[test]
+fn replay_verification_conflict_and_draft_recheck() {
+    let mut rows = vec![];
+    for (id, args, text, failed) in [
+        (
+            "a",
+            json!({"path":"SECRET","verify":"python SECRET 2>&1 | head -22"}),
+            "Edits applied. Verification exit 0 (123 bytes)\nTraceback (most recent call last):\npexpect.exceptions.TIMEOUT: SECRET",
+            false,
+        ),
+        (
+            "b",
+            json!({"path":"SECRET","verify":"python SECRET"}),
+            "[edit draft SECRET] Nothing written.\nOverlapping edits at lines 1..2",
+            true,
+        ),
+        (
+            "c",
+            json!({"retry":"SECRET"}),
+            "Edits applied. Verification exit 0 (11 bytes)\n(no output)\nApplied 1 edit(s)\ntest result: FAILED.",
+            false,
+        ),
+        (
+            "d",
+            json!({"path":"SECRET"}),
+            "[edit draft x] Nothing written. unknown field `.newText`",
+            true,
+        ),
+        (
+            "e",
+            json!({"retry":"x"}),
+            "Invalid edit retry: No matching current edit draft.",
+            true,
+        ),
+        (
+            "f",
+            json!({"path":"SECRET"}),
+            "Edits applied. Verification exit 0 (123 bytes)\ntest result: ok. 14 passed; 0 failed;",
+            false,
+        ),
+    ] {
+        let mut c = call(id);
+        c["message"]["tool_calls"][0]["arguments"] = json!(args.to_string());
+        c["message"]["tool_calls"][0]["name"] = json!("edit");
+        rows.push(c);
+        let mut t = error(id, text);
+        t["message"]["is_error"] = json!(failed);
+        rows.push(t);
+    }
+    let d = fixture(rows);
+    let raw = run(d.path(), &["audit"], true);
+    assert!(!raw.contains("SECRET"));
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    let r = &report["timeline"];
+    assert_eq!(r[1]["symptom"], "verification_conflict");
+    assert_eq!(r[3]["symptom"], "edit_overlap");
+    assert_eq!(r[5]["signals"]["recheck_of"], 2);
+    assert!(r[5]["symptom"].is_null());
+    assert_eq!(r[7]["symptom"], "edit_dot_new_text");
+    assert_eq!(r[9]["symptom"], "edit_invalid_draft");
+    assert_eq!(r[11]["follow_up"], 8);
+    assert_eq!(r[11]["signals"]["test_passes"], 14);
+    assert_eq!(report["overview"]["sessions"][0]["errors"], 3);
+}
+#[test]
+fn replay_background_notices() {
+    let uuid = "12345678-1234-1234-1234-123456789abc";
+    let note = |id: &str| json!({"type":"message","message":{"role":"user","content":format!("[Background task update] Session events, not a new user request. Tail output included below (use bg_task status only if full output is needed).\n{id} completed exit=0 · SECRET\n  | {id} failed exit=1 · SECRET")}});
+    let d = fixture(vec![
+        call("a"),
+        json!({"type":"message","message":{"role":"tool","tool_name":"bg_task","tool_call_id":"a","content":json!({"id":uuid,"status":"running"}).to_string()}}),
+        note("unknown"),
+        note(uuid),
+        call("b"),
+    ]);
+    let raw = run(d.path(), &["audit"], true);
+    assert!(!raw.contains(uuid) && !raw.contains("SECRET"));
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        report["timeline"][2]["jobs"],
+        json!([{"job":1,"state":"completed","exit":0}])
+    );
+    assert_eq!(report["overview"]["sessions"][0]["observed_tools"], 1);
+    assert_ne!(report["analysis"][0]["steps"][1]["user_sequence"], 4);
+}
 fn call(id: &str) -> Value {
     json!({"type":"message","message":{"role":"assistant","tool_calls":[{"id":id,"arguments":"SECRET"}]}})
 }
