@@ -17,9 +17,10 @@ fn markdown(v: &Value, local_only: bool) -> String {
     if !local_only && let Some(md) = v["review"]["diagnosis"].as_str() {
         writeln!(
             out,
-            "## 模型审核 · {} · {}\n\n{md}\n\n---\n",
+            "## 模型审核 · {} · {}\n\n**生成报告时{}**\n\n{md}\n\n---\n",
             incremental::label(&v["review"]),
-            v["review"]["model"].as_str().unwrap_or_default()
+            v["review"]["model"].as_str().unwrap_or_default(),
+            usage::label(&v["review"])
         )
         .unwrap();
     }

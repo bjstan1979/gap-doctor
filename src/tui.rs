@@ -232,7 +232,12 @@ pub fn describe(v: &Value, timeline: bool) -> String {
         }
     }
     if !timeline && let Some(s) = v["review"]["diagnosis"].as_str() {
-        text += &format!("\nModel review  ·  {}\n{}\n", v["review"]["model"], s)
+        text += &format!(
+            "\nModel review  ·  {}\n生成报告时{}\n{}\n",
+            v["review"]["model"],
+            usage::label(&v["review"]),
+            s
+        )
     }
     if let Some(s) = v["review_error"].as_str() {
         text += &format!("\nReview unavailable   {s}")
@@ -335,6 +340,7 @@ fn document(v: &Value, stale: bool) -> Text<'static> {
             .cyan(),
         );
         doc.push_line(incremental::label(&v["review"]).gray());
+        doc.push_line(format!("生成报告时{}", usage::label(&v["review"])).cyan());
         if let Some(n) = v["review"]["omitted_rows"].as_u64().filter(|n| *n > 0) {
             doc.push_line(format!("审核包因容量限制省略 {n} 条事件").yellow());
         }
@@ -674,12 +680,15 @@ pub fn run(app: App) -> Result<()> {
                                 }
                             }
                         }
-                        view.notice = format!(" ✓ 审核完成 · {title} · h 查看历史");
+                        let spend = usage::action(&v);
+                        view.notice = format!(" ✓ {spend} · {title} · h 查看历史");
                         if job.export {
                             view.notice =
                                 match app.export(v["id"].as_str().unwrap_or_default(), None, false)
                                 {
-                                    Ok(p) => format!(" ✓ 已导出 {title}\n {}", p.display()),
+                                    Ok(p) => {
+                                        format!(" ✓ {spend} · 已导出 {title}\n {}", p.display())
+                                    }
                                     Err(e) => format!("导出失败：{e}"),
                                 };
                         }
@@ -724,16 +733,18 @@ pub fn run(app: App) -> Result<()> {
                     } else {
                         "本地报告"
                     };
-                    let cached = view.displayed.as_deref() == v["id"].as_str();
                     view.displayed = v["id"].as_str().map(str::to_owned);
                     view.notice = format!(" ✓ {kind}已存入历史 · Enter 导出 Markdown · h 查看历史");
-                    if cached {
-                        view.notice = " ✓ 没有变化，已复用上次审核 · 未调用模型".into();
+                    if v["review"].is_object() {
+                        view.notice = format!(" ✓ {} · Enter 导出", usage::action(&v));
                     }
                     view.body =
                         document(&v, !app.is_current(v["id"].as_str().unwrap_or_default())?);
                     if export_after_save {
                         view.export(&app);
+                        if v["review"].is_object() {
+                            view.notice = format!("{} · {}", usage::action(&v), view.notice);
+                        }
                     }
                 }
                 Err(e) => view.notice = clean(&format!("{e:#}")),

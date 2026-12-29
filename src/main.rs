@@ -10,6 +10,7 @@ mod monitor;
 mod signals;
 mod store;
 mod tui;
+mod usage;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -286,7 +287,13 @@ impl App {
         let mut failure = None;
         if review {
             match self.review_mode(data, question, incremental)? {
-                incremental::Outcome::Cached(old) => return Ok(old),
+                incremental::Outcome::Cached(mut old) => {
+                    // UI action metadata only; never change the saved snapshot or JSON API.
+                    if self.review_task.is_some() {
+                        old["reused"] = json!(true);
+                    }
+                    return Ok(old);
+                }
                 incremental::Outcome::New(Ok(v)) => report["review"] = v,
                 incremental::Outcome::New(Err(e)) => {
                     report["review_error"] = json!(e.to_string());
