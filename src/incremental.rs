@@ -67,7 +67,9 @@ impl App {
                 let old = self.report(id)?;
                 let review = &old["review"];
                 mode = "full_fallback";
-                if review["model"] == route
+                if old["analysis"][0]["delivery"].is_object()
+                    && old["analysis"][0]["delivery"]["external"].is_null()
+                    && review["model"] == route
                     && review["reusable"] != false
                     && old["overview"]["sessions"]
                         .as_array()

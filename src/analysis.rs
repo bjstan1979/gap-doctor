@@ -476,6 +476,7 @@ pub fn summary(i: usize, a: &Value) -> String {
             c["view_errors"]
         );
     }
+    text += &delivery::summary(&a["delivery"]);
     if let Some(events) = a["signals"].as_array().filter(|v| !v.is_empty()) {
         text += "后续验证（仅为证据，不代表验收通过）\n";
         for e in events

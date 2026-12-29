@@ -33,6 +33,60 @@ fn audit(rows: Vec<Value>) -> Value {
     let v: Value = serde_json::from_str(&raw).unwrap();
     v["analysis"][0].clone()
 }
+#[test]
+fn test_evolution_and_external_acceptance() {
+    let mut rows = vec![state("1", "running", 0)];
+    for (i, text) in [
+        "Ran 34 tests in 0.1s\nOK",
+        "Ran 35 tests in 0.1s\nFAILED (failures=1, errors=2)",
+        "Ran 34 tests in 0.1s\nOK",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = i.to_string();
+        let mut c = call(&id);
+        c["message"]["tool_calls"][0]["arguments"] = json!(
+            json!({"command":"python3 -m unittest discover -s SECRET 2>&1 | tail -4"}).to_string()
+        );
+        c["timestamp"] = json!(format!("2026-01-01T00:00:0{}Z", i * 2 + 1));
+        rows.push(c);
+        let mut t = ok(&id, "bash");
+        t["message"]["content"] = json!(text);
+        t["timestamp"] = json!(format!("2026-01-01T00:00:0{}Z", i * 2 + 2));
+        rows.push(t);
+    }
+    rows.push(state("1", "completed", 7));
+    rows.push(state("2", "running", 30));
+    let mut c = call("next");
+    c["timestamp"] = json!("2026-01-01T00:00:31Z");
+    rows.push(c);
+    rows.push(state("2", "interrupted", 32));
+    let d = fixture(rows);
+    let raw = run(
+        d.path(),
+        &["audit", "--session", "t", "--acceptance", "16/16"],
+        true,
+    );
+    assert!(!raw.contains("SECRET"));
+    let r: Value = serde_json::from_str(&raw).unwrap();
+    let v = &r["analysis"][0]["delivery"];
+    assert_eq!(v["runtime"], "interrupted");
+    assert_eq!(v["external"]["passed"], 16);
+    assert_eq!(v["conflicts"], 1);
+    assert_eq!(v["ok_to_failed"], 1);
+    assert_eq!(v["count_drop_examples"][0]["after"], 34);
+    assert_eq!(v["call_to_result"]["total_ms"], 3000);
+    assert_eq!(v["result_to_next_assistant"]["total_ms"], 2000);
+    assert_eq!(r["overview"]["sessions"][0]["errors"], 0);
+    run(
+        d.path(),
+        &["audit", "--session", "t", "--acceptance", "17/16"],
+        false,
+    );
+    let plain: Value = serde_json::from_str(&run(d.path(), &["audit"], true)).unwrap();
+    assert!(plain["analysis"][0]["delivery"]["external"].is_null());
+}
 fn state(id: &str, s: &str, sec: u8) -> Value {
     json!({"timestamp":format!("2026-01-01T00:00:{sec:02}Z"),"type":"run","model":"SECRET","provider":"SECRET","status":s,"turn_id":id})
 }

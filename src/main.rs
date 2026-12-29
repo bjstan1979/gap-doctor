@@ -1,5 +1,6 @@
 mod analysis;
 mod closure;
+mod delivery;
 mod diagnosis;
 mod evidence;
 mod export;
@@ -9,6 +10,7 @@ mod markdown;
 mod monitor;
 mod signals;
 mod store;
+mod test_runs;
 mod tui;
 mod usage;
 
@@ -66,6 +68,9 @@ enum Action {
         /// Include this question verbatim in the model request
         #[arg(long, requires = "review")]
         ask: Option<String>,
+        /// Attach user-supplied independent checks (passed/total) for one named session
+        #[arg(long, requires = "session", conflicts_with = "incremental")]
+        acceptance: Option<String>,
     },
     /// Show or change the review model (provider/model)
     Model { route: Option<String> },
@@ -214,7 +219,7 @@ impl App {
         let mut input = tempfile::tempfile()?;
         let mut output = tempfile::tempfile()?;
         let prompt = format!(
-            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。signals 仅为输出特征，follow_up 为同目标后续操作，不证明已修复；background_notice 来自日志通知，verification_conflict 需复核。transition 是后续证据：partial_export_check 表示 CLI 导出和内容检查有通过迹象，但未确认原产物；recheck_exit_zero 表示重跑退出零。shell_check.stages 是静态命令阶段，不是逐段退出码。write_signals_before_observation 只计任务观测之间的编辑信号，不证明并发写入或版本变化。只回答调查报告，不使用工具。重点问题：{question}\n{}",
+            "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。signals 仅为输出特征，follow_up 为同目标后续操作，不证明已修复；background_notice 来自日志通知，verification_conflict 需复核。transition 是后续证据：partial_export_check 表示 CLI 导出和内容检查有通过迹象，但未确认原产物；recheck_exit_zero 表示重跑退出零。shell_check.stages 是静态命令阶段，不是逐段退出码。write_signals_before_observation 只计任务观测之间的编辑信号，不证明并发写入或版本变化。delivery 中独立验收为用户提供；区别运行中断、测试摘要与交付。测试计数非唯一用例，转失败或数量下降需核对范围；事件间隔不等于推理耗时。只回答调查报告，不使用工具。重点问题：{question}\n{}",
             packet
         );
         input.write_all(prompt.as_bytes())?;
@@ -434,6 +439,7 @@ fn main() -> Result<()> {
             incremental,
             summary,
             ask,
+            acceptance,
         }) => {
             let mut files = journal::list(&app.gap)?;
             if let Some(id) = session {
@@ -448,8 +454,12 @@ fn main() -> Result<()> {
                 !incremental || files.len() == 1,
                 "--incremental requires one session"
             );
+            let mut data = load(&files)?;
+            if let Some(s) = acceptance {
+                delivery::accept(&mut data, &s)?;
+            }
             let report = app.save_mode(
-                &load(&files)?,
+                &data,
                 review,
                 ask.as_deref().unwrap_or(""),
                 if incremental { Some(&files[0]) } else { None },

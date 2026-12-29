@@ -42,6 +42,7 @@ impl Evidence {
         let mut jobs = HashMap::<String, usize>::new();
         let mut tracker = signals::Tracker::default();
         let mut chain = closure::Chain::default();
+        let mut suites = test_runs::Suites::default();
         let mut failed = 0;
         let mut counts = BTreeMap::new();
         let mut status = None;
@@ -166,7 +167,14 @@ impl Evidence {
                     let mut r =
                         json!({"type":"tool","tool":tool,"error":is_error,"bytes":content.len()});
                     if let Some((group, size, origin, c)) = calls.remove(tool_call_id.as_str()) {
-                        tracker.inspect(c, content, self.rows.len() + 1, &mut r, &mut chain);
+                        tracker.inspect(
+                            c,
+                            content,
+                            self.rows.len() + 1,
+                            &mut r,
+                            &mut chain,
+                            &mut suites,
+                        );
                         r["call_ref"] = json!(origin);
                         r["args_group"] = json!(group);
                         r["args_bytes"] = json!(size);
@@ -288,8 +296,11 @@ impl Evidence {
                 .filter(|r| r["tool"] == "edit" && r["error"] == true)
                 .count()
         );
-        self.analyses
-            .push(analysis::analyze(&entries, rows, parse_us)?);
+        let mut analysis = analysis::analyze(&entries, rows, parse_us)?;
+        let metrics = delivery::summarize(rows, &entries, &session["status"]);
+        analysis["delivery"] = metrics.clone();
+        session["delivery"] = metrics;
+        self.analyses.push(analysis);
         self.sessions.push(session);
         Ok(())
     }

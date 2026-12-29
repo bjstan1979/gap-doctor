@@ -66,6 +66,7 @@ impl Tracker {
         id: usize,
         r: &mut Value,
         chain: &mut closure::Chain,
+        suites: &mut test_runs::Suites,
     ) {
         let edit = r["tool"] == "edit";
         if !edit && r["tool"] != "bash" {
@@ -171,9 +172,11 @@ impl Tracker {
         {
             r["symptom"] = json!("export_check_failed")
         }
-        let failure = if output
-            .lines()
-            .any(|l| l.starts_with("test result: FAILED."))
+        let test_failure = suites.inspect(cmd, args["cwd"].as_str().unwrap_or("."), output, r);
+        let failure = if test_failure
+            || output
+                .lines()
+                .any(|l| l.starts_with("test result: FAILED."))
         {
             Some("test_failed")
         } else if output.contains("Traceback (most recent call last):")
