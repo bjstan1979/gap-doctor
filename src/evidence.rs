@@ -288,9 +288,12 @@ impl Evidence {
 // Keep the first and last portions plus symptom references in a bounded packet.
 impl Evidence {
     pub fn packet(&self) -> Value {
+        self.packet_since(0)
+    }
+    pub fn packet_since(&self, skip: usize) -> Value {
         let mut refs = std::collections::BTreeSet::new();
         for list in self.groups.values() {
-            refs.extend(list.iter().take(12).copied())
+            refs.extend(list.iter().copied().filter(|i| *i > skip).take(12))
         }
         for s in &self.sessions {
             let a = s["range"][0].as_u64().unwrap() as usize;
@@ -310,12 +313,13 @@ impl Evidence {
                 refs.insert(id as usize);
             }
         }
+        refs.retain(|i| *i > skip);
         let mut left = 48_000;
         let mut rows = Vec::new();
         for id in refs
             .iter()
             .copied()
-            .chain((1..=self.rows.len()).filter(|i| !refs.contains(i)))
+            .chain((skip + 1..=self.rows.len()).filter(|i| !refs.contains(i)))
         {
             let r = &self.rows[id - 1];
             let size = r.to_string().len();
@@ -328,6 +332,6 @@ impl Evidence {
             }
         }
         rows.sort_by_key(|r| r["ref"].as_u64());
-        json!({"overview":self.overview(),"omitted_rows":self.rows.len()-rows.len(),"events":rows})
+        json!({"overview":self.overview(),"omitted_rows":self.rows.len()-skip-rows.len(),"events":rows})
     }
 }

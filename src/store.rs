@@ -47,6 +47,32 @@ impl App {
  CREATE INDEX IF NOT EXISTS by_session ON sources(session_key,report DESC);")?;
         Ok(db)
     }
+    pub fn is_current(&self, id: &str) -> Result<bool> {
+        use std::io::Read;
+        let db = self.db()?;
+        let mut expected = db
+            .prepare("SELECT session_key,digest FROM sources WHERE report=?1")?
+            .query_map([id], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        if expected.is_empty() {
+            return Ok(false);
+        }
+        for p in journal::list(&self.gap)? {
+            if let Some(digest) = expected.remove(&key(&p)) {
+                let mut hash = Sha256::new();
+                if fs::File::open(p)
+                    .and_then(|f| std::io::copy(&mut f.take(64 * 1024 * 1024 + 1), &mut hash))
+                    .is_err()
+                    || hash.finalize()[..] != digest[..]
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(expected.is_empty())
+    }
     pub fn reviews(&self) -> Result<Reviews> {
         let db = self.db()?;
         let mut out = HashMap::new();

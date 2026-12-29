@@ -240,6 +240,10 @@ fn document(v: &Value, stale: bool) -> Text<'static> {
             )
             .cyan(),
         );
+        doc.push_line(incremental::label(&v["review"]).gray());
+        if let Some(n) = v["review"]["omitted_rows"].as_u64().filter(|n| *n > 0) {
+            doc.push_line(format!("审核包因容量限制省略 {n} 条事件").yellow());
+        }
         if stale {
             doc.push_line("会话已更新，以下为上次审核。按 a 重新审核。".yellow());
         }
@@ -279,7 +283,38 @@ impl View {
                             .is_ok()
                             && h.finalize()[..] == digest[..];
                         self.displayed = Some(id.clone());
-                        document(&v, !current)
+                        let mut doc = document(&v, !current);
+                        if !current {
+                            let message = load(&self.files[i..=i])
+                                .ok()
+                                .and_then(|d| {
+                                    if d.sessions[0]["torn"] == true
+                                        || !incremental::appended(
+                                            &self.files[i],
+                                            &v,
+                                            digest,
+                                            &d.sources[0].1,
+                                        )
+                                        .ok()?
+                                    {
+                                        return None;
+                                    }
+                                    incremental::delta(&d, &v)
+                                })
+                                .map(|d| {
+                                    format!(
+                                        "新增 {} 事件 · {} 工具 · {} 编辑 · {} 错误 · {} 压缩",
+                                        d["events"],
+                                        d["tools"],
+                                        d["edits"],
+                                        d["errors"],
+                                        d["compactions"]
+                                    )
+                                })
+                                .unwrap_or_else(|| "无法确认连续追加 · 需重新核实基线".into());
+                            doc.lines.insert(0, Line::from(message).yellow());
+                        }
+                        doc
                     })
                 } else {
                     load(&self.files[i..=i]).map(|d|Text::from(describe(&json!({"overview":d.overview(),"analysis":d.analyses,"diagnosis":diagnosis::findings(&d)}),false)))
@@ -443,7 +478,7 @@ impl View {
         );
         let line = match self.page {
             Page::Sessions => {
-                "Enter 导出当前报告 .md   a 模型审核   c 本地比较   A 联合审核最近 5 个"
+                "a 增量审核   A 完整审核   v 版本   Enter 导出   c 本地比较   g 联合审核 5 个"
             }
             Page::Models => "Enter set model",
             Page::Reports => "Enter 导出当前报告 .md",
@@ -482,6 +517,7 @@ pub fn run(app: App) -> Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (tx, rx) = mpsc::channel::<Result<Reply>>();
     let mut busy = None;
+    let mut choosing = false;
     loop {
         if let Ok(reply) = rx.try_recv() {
             busy = None;
@@ -500,9 +536,14 @@ pub fn run(app: App) -> Result<()> {
                     } else {
                         "本地报告"
                     };
+                    let cached = view.displayed.as_deref() == v["id"].as_str();
                     view.displayed = v["id"].as_str().map(str::to_owned);
                     view.notice = format!(" ✓ {kind}已存入历史 · Enter 导出 Markdown · h 查看历史");
-                    view.body = document(&v, false);
+                    if cached {
+                        view.notice = " ✓ 没有变化，已复用上次审核 · 未调用模型".into();
+                    }
+                    view.body =
+                        document(&v, !app.is_current(v["id"].as_str().unwrap_or_default())?);
                     if export_after_save {
                         view.export(&app);
                     }
@@ -533,7 +574,29 @@ pub fn run(app: App) -> Result<()> {
         }
         let i = view.state.selected().unwrap_or(0);
         let res = (|| -> Result<()> {
-            match key.code {
+            let mut local = false;
+            let mut auto_export = false;
+            let code = if choosing {
+                choosing = false;
+                match key.code {
+                    K::Char('1') => {
+                        local = true;
+                        K::Enter
+                    }
+                    K::Char('2') => {
+                        view.export(&app);
+                        return Ok(());
+                    }
+                    K::Char('3') => {
+                        auto_export = true;
+                        K::Char('a')
+                    }
+                    _ => return Ok(()),
+                }
+            } else {
+                key.code
+            };
+            match code {
                 K::Up | K::Char('k') => view.select(&app, i.saturating_sub(1)),
                 K::Down | K::Char('j') => {
                     view.select(&app, (i + 1).min(view.items.len().saturating_sub(1)))
@@ -542,6 +605,29 @@ pub fn run(app: App) -> Result<()> {
                 K::PageUp => view.scroll = view.scroll.saturating_sub(6),
                 K::Esc | K::Char('r') => view.show(&app, Page::Sessions, vec![])?,
                 K::Char('h') => view.show(&app, Page::Reports, vec![])?,
+                K::Char('v') if view.page == Page::Sessions && !view.files.is_empty() => {
+                    let key = store::key(&view.files[i]);
+                    let db = app.db()?;
+                    let versions=db.prepare("SELECT report FROM sources JOIN reports ON id=report WHERE session_key=?1 AND markdown IS NOT NULL ORDER BY report DESC")?.query_map([key],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    if versions.is_empty() {
+                        view.notice = " 尚无审核版本".into();
+                    } else {
+                        view.show(&app, Page::Reports, vec![])?;
+                        let mut names = std::mem::take(&mut view.items)
+                            .into_iter()
+                            .zip(std::mem::take(&mut view.labels))
+                            .collect::<std::collections::HashMap<_, _>>();
+                        for (j, id) in versions.iter().enumerate() {
+                            if let Some(label) = names.remove(id) {
+                                view.labels
+                                    .push(format!("V{} · {label}", versions.len() - j));
+                                view.items.push(id.clone());
+                            }
+                        }
+                        view.select(&app, 0);
+                        view.notice = " 当前会话审核版本 · Esc 返回".into();
+                    }
+                }
                 K::Enter if view.page == Page::Models && !view.items.is_empty() => {
                     app.set(&view.items[i])?;
                     view.model = view.items[i].clone();
@@ -555,12 +641,22 @@ pub fn run(app: App) -> Result<()> {
                         let _ = tx.send(app.models().map(Reply::Models));
                     });
                 }
-                K::Enter if view.displayed.is_some() => view.export(&app),
-                K::Enter | K::Char('c' | 'a' | 'A')
+                K::Enter if view.displayed.is_some() && !local => {
+                    if view.page == Page::Sessions
+                        && let Some(id) = &view.displayed
+                        && !app.is_current(id)?
+                    {
+                        choosing = true;
+                        view.notice=" 会话已更新或不可核实：1 最新本地诊断   2 原报告   3 模型审核后导出   Esc 取消".into();
+                    } else {
+                        view.export(&app)
+                    }
+                }
+                K::Enter | K::Char('c' | 'a' | 'A' | 'g')
                     if view.page == Page::Sessions && !view.files.is_empty() =>
                 {
-                    let review = matches!(key.code, K::Char('a' | 'A'));
-                    let files = if matches!(key.code, K::Char('c' | 'A')) {
+                    let review = matches!(code, K::Char('a' | 'A' | 'g'));
+                    let files = if matches!(code, K::Char('c' | 'g')) {
                         view.files.iter().take(5).cloned().collect()
                     } else {
                         vec![view.files[i].clone()]
@@ -577,8 +673,14 @@ pub fn run(app: App) -> Result<()> {
                     std::thread::spawn(move || {
                         let _ = tx.send(
                             load(&files)
-                                .and_then(|d| app.save(&d, review, ""))
-                                .map(|v| Reply::Report(v, key.code == K::Enter)),
+                                .and_then(|d| {
+                                    if code == K::Char('a') {
+                                        app.save_mode(&d, true, "", Some(&files[0]))
+                                    } else {
+                                        app.save(&d, review, "")
+                                    }
+                                })
+                                .map(|v| Reply::Report(v, auto_export || code == K::Enter)),
                         );
                     });
                 }

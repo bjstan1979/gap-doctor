@@ -2,6 +2,7 @@ mod analysis;
 mod diagnosis;
 mod evidence;
 mod export;
+mod incremental;
 mod journal;
 mod markdown;
 mod monitor;
@@ -53,6 +54,9 @@ enum Action {
         last: Option<usize>,
         #[arg(long)]
         review: bool,
+        /// Reuse or extend a single-session review
+        #[arg(long, requires = "review", conflicts_with = "ask")]
+        incremental: bool,
         /// Print a concise local diagnosis instead of the full JSON timeline
         #[arg(long)]
         summary: bool,
@@ -190,8 +194,7 @@ impl App {
         ensure!(!models.is_empty(), "no models available");
         Ok(models)
     }
-    fn review(&self, data: &Evidence, question: &str) -> Result<Value> {
-        let route = self.route()?.context("select a model first")?;
+    fn review(&self, packet: Value, question: &str, route: String) -> Result<Value> {
         let (provider, model) = split(&route)?;
         let dir = tempfile::tempdir()?;
         let mut child = self
@@ -215,7 +218,7 @@ impl App {
             .context("cannot launch gap-harness")?;
         let prompt = format!(
             "用中文独立分析以下脱敏执行记录。调查跨会话模式、浪费、异常指标及潜在框架缺陷。引用 session 和 ref，区分可证事实、假设及最小验证方法。错误计数不能证明归因。缺失指标未知，完成不等于正确。只回答调查报告，不使用工具。重点问题：{question}\n{}",
-            data.packet()
+            packet
         );
         let written = child
             .stdin
@@ -241,14 +244,24 @@ impl App {
         Ok(json!({"model":route,"diagnosis":result["text"],"usage":result["usage"]}))
     }
     fn save(&self, data: &Evidence, review: bool, question: &str) -> Result<Value> {
+        self.save_mode(data, review, question, None)
+    }
+    fn save_mode(
+        &self,
+        data: &Evidence,
+        review: bool,
+        question: &str,
+        incremental: Option<&Path>,
+    ) -> Result<Value> {
         let mut db = self.db()?;
         let id = Uuid::now_v7().to_string();
         let mut report = json!({"schema":2,"analysis":data.analyses,"id":id,"overview":data.overview(),"timeline":data.rows,"diagnosis":diagnosis::findings(data)});
         let mut failure = None;
         if review {
-            match self.review(data, question) {
-                Ok(v) => report["review"] = v,
-                Err(e) => {
+            match self.review_mode(data, question, incremental)? {
+                incremental::Outcome::Cached(old) => return Ok(old),
+                incremental::Outcome::New(Ok(v)) => report["review"] = v,
+                incremental::Outcome::New(Err(e)) => {
                     report["review_error"] = json!(e.to_string());
                     failure = Some(e)
                 }
@@ -381,6 +394,7 @@ fn main() -> Result<()> {
             session,
             last,
             review,
+            incremental,
             summary,
             ask,
         }) => {
@@ -393,7 +407,16 @@ fn main() -> Result<()> {
                 ensure!((1..=50).contains(&n), "--last must be 1..50");
                 files.truncate(n)
             }
-            let report = app.save(&load(&files)?, review, ask.as_deref().unwrap_or(""))?;
+            ensure!(
+                !incremental || files.len() == 1,
+                "--incremental requires one session"
+            );
+            let report = app.save_mode(
+                &load(&files)?,
+                review,
+                ask.as_deref().unwrap_or(""),
+                if incremental { Some(&files[0]) } else { None },
+            )?;
             if summary {
                 println!("{}", tui::describe(&report, false));
             } else {
