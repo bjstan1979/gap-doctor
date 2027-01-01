@@ -600,3 +600,177 @@ fn private_read_only_replay_and_consistency() {
     .unwrap();
     run(root, &["audit", "--session", "case"], false);
 }
+
+#[test]
+fn agent_friction_workarounds_plugin_and_tool_face() {
+    let call_tool = |id: &str, name: &str, args: Value| {
+        json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "tool_calls": [{"id": id, "name": name, "arguments": args.to_string()}]
+            }
+        })
+    };
+    let tool_res = |id: &str, name: &str, content: &str, is_error: bool| {
+        json!({
+            "type": "message",
+            "message": {
+                "role": "tool",
+                "tool_call_id": id,
+                "tool_name": name,
+                "content": content,
+                "is_error": is_error
+            }
+        })
+    };
+    let rows = vec![
+        state("t1", "running", 0),
+        // 1) tool_search loads built-in deferred tool + custom plugin tool (early in run)
+        call_tool("ts1", "tool_search", json!({"query": "SECRET"})),
+        tool_res(
+            "ts1",
+            "tool_search",
+            "- `glob` (loaded): Find files | params: pattern\n- `SECRET_custom_plugin` (loaded): Custom | params: x",
+            false,
+        ),
+        // 2) tool_search miss
+        call_tool("ts2", "tool_search", json!({"query": "SECRET_missing"})),
+        tool_res(
+            "ts2",
+            "tool_search",
+            "No matching tools found. Available deferred tools: glob, web_search",
+            false,
+        ),
+        // 3) grep regex error -> bash rg workaround (grep_to_bash)
+        call_tool("g1", "grep", json!({"pattern": "(?!SECRET)"})),
+        tool_res(
+            "g1",
+            "grep",
+            "Error: Invalid grep regex: (?!SECRET): look-around not supported",
+            true,
+        ),
+        call_tool("b1", "bash", json!({"command": "rg -P '(?!SECRET)' src/"})),
+        tool_res("b1", "bash", "src/SECRET.rs:1: hit", false),
+        // 4) grep literal_fallback + miss + hints + undecided + skipped -> grep retry (grep_retry_pattern)
+        call_tool("g2", "grep", json!({"pattern": "SECRET["})),
+        tool_res(
+            "g2",
+            "grep",
+            "No matches for 'SECRET[' in 10 searched file(s).\nhint: case-insensitive there are 2 match(es) in 1 file(s), e.g. src/SECRET.rs:1: hit\n… (not a valid regex (unclosed), so it was searched as literal text; 1 line(s) undecided at the regex step limit, simplify the pattern to check them; files not searched: 2 binary (NUL))",
+            false,
+        ),
+        call_tool("g3", "grep", json!({"pattern": "SECRET_fixed"})),
+        tool_res("g3", "grep", "src/SECRET.rs:1: hit", false),
+        // 5) edit error on SECRET/a.rs -> write on SECRET/a.rs (edit_to_write)
+        call_tool("e1", "edit", json!({"path": "SECRET/a.rs"})),
+        tool_res(
+            "e1",
+            "edit",
+            "[edit draft d1] Nothing written. Unread or truncated line",
+            true,
+        ),
+        call_tool(
+            "w1",
+            "write",
+            json!({"path": "SECRET/a.rs", "content": "SECRET"}),
+        ),
+        tool_res("w1", "write", "Wrote SECRET/a.rs", false),
+        // 6) read not found -> bash cat workaround (read_to_bash)
+        call_tool("r1", "read", json!({"path": "SECRET/missing.rs"})),
+        tool_res(
+            "r1",
+            "read",
+            "Error: Cannot read SECRET/missing.rs: No such file or directory (os error 2)",
+            true,
+        ),
+        call_tool("b2", "bash", json!({"command": "cat SECRET/other.rs"})),
+        tool_res("b2", "bash", "SECRET", false),
+        // 7) plugin_blocked
+        call_tool("b3", "bash", json!({"command": "rm -rf SECRET"})),
+        tool_res("b3", "bash", "Error: Blocked by plugin SECRET_guard", true),
+        // 8) piped build/test should NOT be counted as bash_read_bypass or bash_search_bypass
+        call_tool(
+            "b4",
+            "bash",
+            json!({"command": "cargo test SECRET 2>&1 | tail -20 | grep ok"}),
+        ),
+        tool_res("b4", "bash", "test result: ok. 1 passed; 0 failed", false),
+        // 9) direct bash bypasses (head-of-pipeline search, read, glob)
+        call_tool(
+            "b5",
+            "bash",
+            json!({"command": "RUST_LOG=info rg SECRET src/ && find SECRET -name '*.rs'"}),
+        ),
+        tool_res("b5", "bash", "src/SECRET.rs", false),
+        call_tool(
+            "b6",
+            "bash",
+            json!({"command": "sed -n '1,20p' SECRET/file.rs"}),
+        ),
+        tool_res("b6", "bash", "SECRET", false),
+        // 10) budget_blocked, edit_mixed_mode, web_fetch_failed, web_search_failed
+        call_tool("g4", "grep", json!({"pattern": "SECRET"})),
+        tool_res(
+            "g4",
+            "grep",
+            "Blocked: turn resource limit reached; not executed",
+            true,
+        ),
+        call_tool("e2", "edit", json!({"path": "SECRET/a.rs"})),
+        tool_res(
+            "e2",
+            "edit",
+            "Error: SECRET/a.rs: Use line edits or oldText separately",
+            true,
+        ),
+        call_tool("wf1", "web_fetch", json!({"url": "https://SECRET.invalid"})),
+        tool_res("wf1", "web_fetch", "Error: request timed out", true),
+        call_tool("ws1", "web_search", json!({"query": "SECRET"})),
+        tool_res("ws1", "web_search", "Error: upstream 503", true),
+        state("t1", "completed", 15),
+    ];
+    let d = fixture(rows);
+    let raw = run(d.path(), &["audit"], true);
+    assert!(!raw.contains("SECRET"), "raw leaked SECRET: {raw}");
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    let fr = &report["analysis"][0]["friction"];
+    assert_eq!(fr["workarounds_total"], 4);
+    assert_eq!(fr["workarounds"]["grep_to_bash"], 1);
+    assert_eq!(fr["workarounds"]["grep_retry_pattern"], 1);
+    assert_eq!(fr["workarounds"]["edit_to_write"], 1);
+    assert_eq!(fr["workarounds"]["read_to_bash"], 1);
+    assert_eq!(fr["bash_bypasses_total"], 3);
+    assert_eq!(fr["bash_bypasses"]["bash_search_bypass"], 1);
+    assert_eq!(fr["bash_bypasses"]["bash_glob_bypass"], 1);
+    assert_eq!(fr["bash_bypasses"]["bash_read_bypass"], 1);
+    assert_eq!(fr["grep_signals"]["grep_miss"], 1);
+    assert_eq!(fr["grep_signals"]["grep_literal_fallback"], 1);
+    assert_eq!(fr["grep_signals"]["grep_has_variants"], 1);
+    assert_eq!(fr["grep_signals"]["grep_budget_undecided"], 1);
+    assert_eq!(fr["grep_signals"]["grep_skipped"], 1);
+    assert_eq!(fr["plugin_blocks"], 1);
+    assert_eq!(fr["budget_blocks"], 1);
+    assert_eq!(fr["tool_face"]["searches"], 2);
+    assert_eq!(fr["tool_face"]["misses"], 1);
+    assert_eq!(fr["tool_face"]["loaded"]["glob"], 1);
+    assert_eq!(fr["tool_face"]["loaded"]["plugin_tool"], 1);
+    assert_eq!(fr["tool_face"]["early_loaded"]["glob"], 1);
+    for code in [
+        "grep_regex_error",
+        "read_not_found",
+        "plugin_blocked",
+        "budget_blocked",
+        "edit_mixed_mode",
+        "web_fetch_failed",
+        "web_search_failed",
+    ] {
+        assert!(raw.contains(code), "missing symptom {code}");
+    }
+    let summary = run(d.path(), &["audit", "--summary"], true);
+    assert!(!summary.contains("SECRET"), "summary leaked SECRET");
+    assert!(summary.contains("Agent 摩擦与绕路"));
+    assert!(summary.contains("grep_to_bash=1"));
+    assert!(summary.contains("edit_to_write=1"));
+    assert!(summary.contains("bash_search_bypass=1"));
+}

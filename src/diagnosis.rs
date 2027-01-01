@@ -8,10 +8,69 @@ pub fn classify(tool: &str, text: &str) -> Option<&'static str> {
     {
         return Some("outcome_unknown");
     }
-    if tool != "edit" {
-        return None;
+    if text.starts_with("Blocked: turn resource limit reached") {
+        return Some("budget_blocked");
     }
-    if text.starts_with("Invalid edit retry: No matching current edit draft") {
+    if text.contains("Blocked by plugin ")
+        || text.contains("tool.before_call failed (fail-closed):")
+    {
+        return Some("plugin_blocked");
+    }
+    match tool {
+        "grep" => {
+            if text.contains("Invalid grep regex:")
+                || text.contains("Invalid grep pattern:")
+                || text.contains("regex parse error")
+            {
+                return Some("grep_regex_error");
+            }
+            if text.contains("Invalid glob") || text.contains("invalid glob") {
+                return Some("grep_glob_error");
+            }
+            if text.contains("Cannot access grep path:")
+                || text.contains("Grep path is not a regular file or directory:")
+            {
+                return Some("grep_path_error");
+            }
+            return None;
+        }
+        "read" => {
+            if text.contains("Cannot read ")
+                && (text.contains("No such file")
+                    || text.contains("os error 2")
+                    || text.contains("not found"))
+            {
+                return Some("read_not_found");
+            }
+            if text.contains("read 'offset' must be")
+                || text.contains("read 'limit' must be")
+                || text.contains("read 'mode' must be")
+            {
+                return Some("read_range_invalid");
+            }
+            if text.contains("appears to be binary")
+                || text.contains("not valid UTF-8")
+                || text.contains("is not a regular file")
+                || text.contains("use grep or bash to read a part of it")
+            {
+                return Some("read_unsupported");
+            }
+            return None;
+        }
+        "tool_search" => {
+            return text
+                .starts_with("No matching tools found.")
+                .then_some("tool_search_miss");
+        }
+        "subagent" => return Some("subagent_failed"),
+        "web_fetch" => return Some("web_fetch_failed"),
+        "web_search" => return Some("web_search_failed"),
+        "edit" => {}
+        _ => return None,
+    }
+    if text.starts_with("Invalid edit retry: No matching ")
+        || text.starts_with("Invalid edit retry: Use only retry")
+    {
         return Some("edit_invalid_draft");
     }
     if text.starts_with("Invalid edit retry: Unknown correction field .newText")
@@ -38,6 +97,8 @@ pub fn classify(tool: &str, text: &str) -> Option<&'static str> {
             "edit_changed"
         } else if text.contains("All edits are no-ops") {
             "edit_noop"
+        } else if text.contains("Use line edits or oldText separately") {
+            "edit_mixed_mode"
         } else if text.starts_with("[edit draft ") {
             "edit_preflight"
         } else {
@@ -187,6 +248,49 @@ fn advice(code: &str) -> (&'static str, &'static str) {
         }
         "tool_count_mismatch" => ("review", "遥测调用数与结果数不同。核对恢复占位及统计范围。"),
         "verification_failed" => ("review", "自动验证失败。检查后续是否针对同一目标复测。"),
+        "budget_blocked" => (
+            "review",
+            "工具调用因轮次资源预算耗尽被拦截，并非工具本身失败。检查轮次预算分配或拆分任务。",
+        ),
+        "edit_mixed_mode" => (
+            "review",
+            "edit 混用了行号编辑与 oldText 替换。分开提交或统一编辑模式。",
+        ),
+        "web_fetch_failed" => ("info", "网页抓取失败。核对目标链接可达性、超时或站点限制。"),
+        "web_search_failed" => ("info", "网页搜索失败。检查搜索服务状态或查询参数。"),
+        "plugin_blocked" => (
+            "check",
+            "工具调用被插件拦截或插件钩子 fail-closed。检查对应插件策略与日志。",
+        ),
+        "grep_regex_error" => (
+            "review",
+            "grep 正则编译失败。检查模型常用正则语法是否应由搜索工具原生支持。",
+        ),
+        "grep_glob_error" => (
+            "review",
+            "grep glob 语法报错。检查过滤表达式或补充更清晰的报错提示。",
+        ),
+        "grep_path_error" => (
+            "review",
+            "grep 目标路径不可访问。核对路径存在性与工作目录。",
+        ),
+        "read_not_found" => (
+            "review",
+            "read 目标文件不存在。检查此前搜索或路径推断是否产生偏差。",
+        ),
+        "read_range_invalid" => ("review", "read 参数范围非法。检查 offset/limit/mode 传参。"),
+        "read_unsupported" => (
+            "info",
+            "read 目标为二进制、非 UTF-8 或超大文件。评估是否需要更友好的替代引导。",
+        ),
+        "tool_search_miss" => (
+            "review",
+            "tool_search 未命中延迟工具。检查工具命名与关键词发现性。",
+        ),
+        "subagent_failed" => (
+            "review",
+            "子代理执行报错。检查子代理预算、工具权限或失败原因。",
+        ),
         "interrupted" | "failed" | "budget_exhausted" => {
             ("review", "轮次未正常完成。查看后续恢复与独立验收。")
         }

@@ -6,7 +6,8 @@ fn label(tool: &str) -> &str {
     match tool {
         "read" | "edit" | "write" | "bash" | "bg_task" | "glob" | "grep" | "repo_map"
         | "web_fetch" | "web_search" | "history_ref" | "undo" | "subagent" | "tool_search"
-        | "mcp_call" | "skill" | "update_plan" | "schedule" => tool,
+        | "mcp_call" | "mcp_search" | "tool_register" | "script_call" | "skill" | "update_plan"
+        | "schedule" => tool,
         _ => "other",
     }
 }

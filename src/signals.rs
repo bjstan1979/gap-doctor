@@ -93,8 +93,56 @@ impl Tracker {
         chain: &mut closure::Chain,
         suites: &mut test_runs::Suites,
     ) {
-        let edit = r["tool"] == "edit";
-        if !edit && r["tool"] != "bash" {
+        let tool = r["tool"].as_str().unwrap_or("");
+        if tool == "grep" {
+            if r["error"] != true {
+                if text.starts_with("No matches for '")
+                    || text.starts_with("No files searched for '")
+                {
+                    r["signals"]["grep_miss"] = json!(true);
+                }
+                if text.contains("not a valid regex (")
+                    && text.contains(", so it was searched as literal text")
+                {
+                    r["signals"]["grep_literal_fallback"] = json!(true);
+                }
+                if text
+                    .lines()
+                    .any(|l| l.starts_with("hint: ") && l.contains(" match(es) in "))
+                {
+                    r["signals"]["grep_has_variants"] = json!(true);
+                }
+                if text.contains("undecided at the regex step limit")
+                    || text.contains("only partly searched at the regex step limit")
+                {
+                    r["signals"]["grep_budget_undecided"] = json!(true);
+                }
+                if text.contains("files not searched:")
+                    || text.contains("candidate file(s) not searched")
+                    || text.contains("walk capped at ")
+                {
+                    r["signals"]["grep_skipped"] = json!(true);
+                }
+            }
+            return;
+        }
+        if tool == "read" {
+            if r["error"] != true
+                && text.starts_with("File: ")
+                && text.contains("exceeds file length)")
+            {
+                r["signals"]["read_offset_exceeded"] = json!(true);
+            }
+            return;
+        }
+        if tool == "tool_search" {
+            if r["error"] != true && text.starts_with("No matching tools found.") {
+                r["signals"]["tool_search_miss"] = json!(true);
+            }
+            return;
+        }
+        let edit = tool == "edit";
+        if !edit && tool != "bash" {
             return;
         }
         let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();

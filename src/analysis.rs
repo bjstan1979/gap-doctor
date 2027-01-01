@@ -1,7 +1,94 @@
 //! Local-only projections. Raw IDs, prompts, arguments and summaries never enter reports.
 use super::*;
 use journal::{ChatMessage as M, Entry, RunStatus as S, SessionPayload as P};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+enum CallMeta {
+    Bash {
+        search: bool,
+        read: bool,
+        glob: bool,
+    },
+    Edit {
+        paths: Vec<String>,
+    },
+    Write {
+        path: Option<String>,
+    },
+}
+
+fn classify_bash_head(cmd: &str) -> (bool, bool, bool) {
+    let (mut search, mut read, mut glob) = (false, false, false);
+    for line in cmd.split([';', '\n']) {
+        for and_seg in line.split("&&") {
+            for seg in and_seg.split("||") {
+                let head = seg.split('|').next().unwrap_or("").trim();
+                if head.is_empty() {
+                    continue;
+                }
+                let toks: Vec<&str> = head.split_whitespace().collect();
+                let mut i = 0;
+                while i < toks.len() && toks[i].contains('=') && !toks[i].starts_with('-') {
+                    i += 1;
+                }
+                if i >= toks.len() {
+                    continue;
+                }
+                let t0 = toks[i].rsplit('/').next().unwrap_or(toks[i]);
+                let t1 = toks.get(i + 1).copied().unwrap_or("");
+                if matches!(t0, "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack")
+                    || (t0 == "git" && t1 == "grep")
+                {
+                    search = true;
+                } else if matches!(t0, "find" | "fd") {
+                    glob = true;
+                } else if matches!(t0, "cat" | "head" | "tail" | "nl")
+                    || (t0 == "sed"
+                        && !toks[i + 1..]
+                            .iter()
+                            .any(|a| *a == "-i" || a.starts_with("-i")))
+                {
+                    read = true;
+                }
+            }
+        }
+    }
+    (search, read, glob)
+}
+
+fn deferred_tool_label(name: &str) -> &'static str {
+    match name {
+        "glob" => "glob",
+        "repo_map" => "repo_map",
+        "web_fetch" => "web_fetch",
+        "web_search" => "web_search",
+        "history_ref" => "history_ref",
+        "undo" => "undo",
+        "subagent" => "subagent",
+        "bg_task" => "bg_task",
+        "mcp_search" => "mcp_search",
+        "mcp_call" => "mcp_call",
+        "tool_register" => "tool_register",
+        "script_call" => "script_call",
+        "skill" => "skill",
+        "update_plan" => "update_plan",
+        "schedule" => "schedule",
+        _ => "plugin_tool",
+    }
+}
+
+fn extract_loaded_tools(text: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("- `")
+            && let Some((name, after)) = rest.split_once('`')
+            && after.starts_with(" (loaded):")
+        {
+            out.push(deferred_tool_label(name));
+        }
+    }
+    out
+}
 
 fn ms(e: &Entry) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(e.timestamp.as_ref()?)
@@ -171,6 +258,20 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
     let mut resumed_at = None;
     let mut pending_budget = None;
     let mut attempt = 0;
+    let mut call_meta: HashMap<&str, CallMeta> = HashMap::new();
+    let mut last_grep_friction: Option<(usize, usize, &'static str)> = None;
+    let mut last_edit_error: Option<(usize, usize, Vec<String>)> = None;
+    let mut last_read_error: Option<(usize, usize)> = None;
+    let mut workaround_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut workaround_examples: Vec<Value> = vec![];
+    let mut bash_bypasses: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut grep_signals: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut tool_searches = 0usize;
+    let mut tool_search_misses = 0usize;
+    let mut tool_face_loaded: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut tool_face_early: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut plugin_blocks = 0usize;
+    let mut budget_blocks = 0usize;
     for (i, e) in entries.iter().enumerate() {
         let seq = i + 1;
         let row = by_seq.get(&seq).copied().unwrap_or(&Value::Null);
@@ -192,6 +293,9 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
                     start = steps.len();
                     seen.clear();
                     drafts.clear();
+                    last_grep_friction = None;
+                    last_edit_error = None;
+                    last_read_error = None;
                     after_resume = false;
                     if let Some((old, s, j)) = previous
                         && matches!(s, S::Interrupted | S::Running)
@@ -219,6 +323,9 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
                     start = steps.len();
                     seen.clear();
                     drafts.clear();
+                    last_grep_friction = None;
+                    last_edit_error = None;
+                    last_read_error = None;
                 }
                 previous = Some((turn_id.as_deref(), *status, i));
             }
@@ -260,11 +367,45 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
                 steps.push(
                     json!({"ref":id,"attempt":attempt,"user_sequence":request.map(|(j,_)|j+1),"expected":tool_calls.len(),"results":[],"verification":[]}),
                 );
-                for c in tool_calls.iter().filter(|c| c.name == "edit") {
-                    if let Ok(args) = serde_json::from_str::<Value>(&c.arguments)
-                        && let Some(origin) = args["retry"].as_str().and_then(|d| drafts.get(d))
-                    {
-                        retries.insert(c.id.as_str(), *origin);
+                for c in tool_calls {
+                    match c.name.as_str() {
+                        "edit" => {
+                            if let Ok(args) = serde_json::from_str::<Value>(&c.arguments) {
+                                if let Some(origin) =
+                                    args["retry"].as_str().and_then(|d| drafts.get(d))
+                                {
+                                    retries.insert(c.id.as_str(), *origin);
+                                }
+                                let paths: Vec<String> = args["files"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|f| f["path"].as_str().map(str::to_owned))
+                                    .chain(args["path"].as_str().map(str::to_owned))
+                                    .collect();
+                                call_meta.insert(c.id.as_str(), CallMeta::Edit { paths });
+                            }
+                        }
+                        "write" => {
+                            if let Ok(args) = serde_json::from_str::<Value>(&c.arguments) {
+                                call_meta.insert(
+                                    c.id.as_str(),
+                                    CallMeta::Write {
+                                        path: args["path"].as_str().map(str::to_owned),
+                                    },
+                                );
+                            }
+                        }
+                        "bash" => {
+                            if let Ok(args) = serde_json::from_str::<Value>(&c.arguments)
+                                && let Some(cmd) = args["command"].as_str()
+                            {
+                                let (search, read, glob) = classify_bash_head(cmd);
+                                call_meta
+                                    .insert(c.id.as_str(), CallMeta::Bash { search, read, glob });
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -364,6 +505,158 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
                         pack["view_errors"].as_array_mut().unwrap().push(json!(id));
                     }
                 }
+                let meta = call_meta.remove(tool_call_id.as_str());
+                if row["symptom"] == "plugin_blocked" {
+                    plugin_blocks += 1;
+                }
+                if row["symptom"] == "budget_blocked" {
+                    budget_blocks += 1;
+                }
+                if tool == "tool_search" {
+                    tool_searches += 1;
+                    if row["signals"]["tool_search_miss"] == true
+                        || row["symptom"] == "tool_search_miss"
+                    {
+                        tool_search_misses += 1;
+                    } else if !failed {
+                        let early = step.saturating_sub(start) < 3;
+                        for loaded in extract_loaded_tools(content) {
+                            *tool_face_loaded.entry(loaded).or_insert(0) += 1;
+                            if early {
+                                *tool_face_early.entry(loaded).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                if tool == "grep" {
+                    for sig in [
+                        "grep_miss",
+                        "grep_literal_fallback",
+                        "grep_has_variants",
+                        "grep_budget_undecided",
+                        "grep_skipped",
+                    ] {
+                        if row["signals"][sig] == true {
+                            *grep_signals.entry(sig).or_insert(0) += 1;
+                        }
+                    }
+                }
+                let mut record_workaround =
+                    |kind: &'static str, from: usize, cause: Option<&'static str>| {
+                        *workaround_counts.entry(kind).or_insert(0) += 1;
+                        if workaround_examples.len() < 32 {
+                            let mut ex = json!({"kind": kind, "from": from, "to": id});
+                            if let Some(c) = cause {
+                                ex["cause"] = json!(c);
+                            }
+                            workaround_examples.push(ex);
+                        }
+                    };
+                let mut matched_bash_workaround = false;
+                if let Some((prev_ref, prev_step, cause)) = last_grep_friction {
+                    if step.saturating_sub(prev_step) > 3 {
+                        last_grep_friction = None;
+                    } else if prev_ref < origin {
+                        match tool {
+                            "bash" => {
+                                if matches!(meta, Some(CallMeta::Bash { search: true, .. })) {
+                                    record_workaround("grep_to_bash", prev_ref, Some(cause));
+                                    matched_bash_workaround = true;
+                                    last_grep_friction = None;
+                                }
+                            }
+                            "grep" => {
+                                let same_args = prior.is_some_and(|(p, _)| p == prev_ref);
+                                if !same_args && step.saturating_sub(prev_step) <= 2 {
+                                    record_workaround("grep_retry_pattern", prev_ref, Some(cause));
+                                    last_grep_friction = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some((prev_ref, prev_step, ref edit_paths)) = last_edit_error {
+                    if step.saturating_sub(prev_step) > 3 {
+                        last_edit_error = None;
+                    } else if prev_ref < origin
+                        && tool == "write"
+                        && let Some(CallMeta::Write { path: Some(ref wp) }) = meta
+                        && (edit_paths.is_empty() || edit_paths.iter().any(|ep| ep == wp))
+                    {
+                        record_workaround("edit_to_write", prev_ref, None);
+                        last_edit_error = None;
+                    }
+                }
+                if let Some((prev_ref, prev_step)) = last_read_error {
+                    if step.saturating_sub(prev_step) > 3 {
+                        last_read_error = None;
+                    } else if prev_ref < origin {
+                        match tool {
+                            "bash" => {
+                                if matches!(meta, Some(CallMeta::Bash { read: true, .. })) {
+                                    record_workaround("read_to_bash", prev_ref, None);
+                                    matched_bash_workaround = true;
+                                    last_read_error = None;
+                                }
+                            }
+                            "read" => {
+                                let same_args = prior.is_some_and(|(p, _)| p == prev_ref);
+                                if !same_args && step.saturating_sub(prev_step) <= 2 {
+                                    record_workaround("read_retry_after_error", prev_ref, None);
+                                    last_read_error = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if tool == "bash"
+                    && !matched_bash_workaround
+                    && let Some(CallMeta::Bash { search, read, glob }) = meta
+                {
+                    if search {
+                        *bash_bypasses.entry("bash_search_bypass").or_insert(0) += 1;
+                    }
+                    if read {
+                        *bash_bypasses.entry("bash_read_bypass").or_insert(0) += 1;
+                    }
+                    if glob {
+                        *bash_bypasses.entry("bash_glob_bypass").or_insert(0) += 1;
+                    }
+                }
+                if tool == "grep" {
+                    let cause = if failed {
+                        Some("error")
+                    } else if row["signals"]["grep_literal_fallback"] == true {
+                        Some("literal_fallback")
+                    } else if row["signals"]["grep_miss"] == true {
+                        Some("miss")
+                    } else {
+                        None
+                    };
+                    if let Some(c) = cause {
+                        last_grep_friction = Some((id, step, c));
+                    } else {
+                        last_grep_friction = None;
+                    }
+                } else if tool == "edit" {
+                    if failed && row["signals"]["applied"] != true {
+                        let paths = match meta {
+                            Some(CallMeta::Edit { paths }) => paths,
+                            _ => vec![],
+                        };
+                        last_edit_error = Some((id, step, paths));
+                    } else if !failed {
+                        last_edit_error = None;
+                    }
+                } else if tool == "read" {
+                    if failed || row["signals"]["read_offset_exceeded"] == true {
+                        last_read_error = Some((id, step));
+                    } else {
+                        last_read_error = None;
+                    }
+                }
                 if tool == "read" && !failed {
                     reads.insert(key, id);
                 }
@@ -437,8 +730,26 @@ pub fn analyze(entries: &[Entry], rows: &[Value], parse_us: u128) -> Result<Valu
     }
     let costs = summarize_cost(&steps, &marked);
     let attributed = steps.iter().filter(|s| s.get("usage").is_some()).count();
+    let workaround_total: usize = workaround_counts.values().sum();
+    let bash_bypasses_total: usize = bash_bypasses.values().sum();
+    let friction = json!({
+        "workarounds_total": workaround_total,
+        "workarounds": workaround_counts,
+        "workaround_examples": workaround_examples,
+        "bash_bypasses_total": bash_bypasses_total,
+        "bash_bypasses": bash_bypasses,
+        "grep_signals": grep_signals,
+        "plugin_blocks": plugin_blocks,
+        "budget_blocks": budget_blocks,
+        "tool_face": {
+            "searches": tool_searches,
+            "misses": tool_search_misses,
+            "loaded": tool_face_loaded,
+            "early_loaded": tool_face_early,
+        }
+    });
     Ok(
-        json!({"signals":rows.iter().filter(|r|r["jobs"].is_array() || r["signals"].is_object() || r["follow_up"].is_number()).map(|r|json!({"ref":r["ref"],"sequence":r["sequence"],"jobs":r["jobs"],"signals":r["signals"],"follow_up":r["follow_up"],"error":r["error"],"symptom":r["symptom"]})).collect::<Vec<_>>(),"steps":steps,"attributed":attributed,"corrections":corrections,"repeats":repeated,"repeat_cost":costs,"repeat_result_bytes":bytes,"recoveries":recoveries,"budget_snapshots":snapshots,"budget_alerts":checks,"effect_alerts":effects,"compactions":packs,"resources":{"committed_bytes":entries.last().map_or(0,|e|e.end_offset),"records":entries.len(),"doctor_parse_us":parse_us,"growth":growth}}),
+        json!({"signals":rows.iter().filter(|r|r["jobs"].is_array() || r["signals"].is_object() || r["follow_up"].is_number()).map(|r|json!({"ref":r["ref"],"sequence":r["sequence"],"jobs":r["jobs"],"signals":r["signals"],"follow_up":r["follow_up"],"error":r["error"],"symptom":r["symptom"]})).collect::<Vec<_>>(),"steps":steps,"attributed":attributed,"corrections":corrections,"repeats":repeated,"repeat_cost":costs,"repeat_result_bytes":bytes,"recoveries":recoveries,"budget_snapshots":snapshots,"budget_alerts":checks,"effect_alerts":effects,"compactions":packs,"friction":friction,"resources":{"committed_bytes":entries.last().map_or(0,|e|e.end_offset),"records":entries.len(),"doctor_parse_us":parse_us,"growth":growth}}),
     )
 }
 
@@ -478,6 +789,58 @@ pub fn summary(i: usize, a: &Value) -> String {
     }
     text += &outcomes::summary(&a["outcomes"]);
     text += &delivery::summary(&a["delivery"]);
+    let fr = &a["friction"];
+    if fr.is_object() {
+        let wa_total = fr["workarounds_total"].as_u64().unwrap_or(0);
+        let bp_total = fr["bash_bypasses_total"].as_u64().unwrap_or(0);
+        let p_blocks = fr["plugin_blocks"].as_u64().unwrap_or(0);
+        let b_blocks = fr["budget_blocks"].as_u64().unwrap_or(0);
+        let tf_searches = fr["tool_face"]["searches"].as_u64().unwrap_or(0);
+        let tf_misses = fr["tool_face"]["misses"].as_u64().unwrap_or(0);
+        let grep_sig_total: u64 = fr["grep_signals"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, v)| v.as_u64())
+            .sum();
+        if wa_total > 0
+            || bp_total > 0
+            || p_blocks > 0
+            || b_blocks > 0
+            || tf_searches > 0
+            || grep_sig_total > 0
+        {
+            text += &format!(
+                "Agent 摩擦与绕路：报错后绕路 {wa_total} · bash 直绕 {bp_total} · grep 信号 {grep_sig_total} · 插件拦截 {p_blocks} · 预算拦截 {b_blocks} · tool_search {tf_searches}（未命中 {tf_misses}）\n"
+            );
+            if let Some(map) = fr["workarounds"].as_object().filter(|m| !m.is_empty()) {
+                let parts: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                text += &format!("  绕路分布：{}\n", parts.join(", "));
+            }
+            if let Some(map) = fr["bash_bypasses"].as_object().filter(|m| !m.is_empty()) {
+                let parts: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                text += &format!("  bash 直绕：{}\n", parts.join(", "));
+            }
+            if let Some(map) = fr["grep_signals"].as_object().filter(|m| !m.is_empty()) {
+                let parts: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                text += &format!("  grep 信号：{}\n", parts.join(", "));
+            }
+            if let Some(map) = fr["tool_face"]["loaded"]
+                .as_object()
+                .filter(|m| !m.is_empty())
+            {
+                let parts: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                text += &format!("  延迟工具加载：{}\n", parts.join(", "));
+            }
+            if let Some(map) = fr["tool_face"]["early_loaded"]
+                .as_object()
+                .filter(|m| !m.is_empty())
+            {
+                let parts: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                text += &format!("  前 3 步高频唤醒：{}\n", parts.join(", "));
+            }
+        }
+    }
     if let Some(events) = a["signals"].as_array().filter(|v| !v.is_empty()) {
         text += "后续验证（仅为证据，不代表验收通过）\n";
         for e in events
