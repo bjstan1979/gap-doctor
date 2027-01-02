@@ -774,3 +774,47 @@ fn agent_friction_workarounds_plugin_and_tool_face() {
     assert!(summary.contains("edit_to_write=1"));
     assert!(summary.contains("bash_search_bypass=1"));
 }
+
+#[test]
+fn request_spans_fallback_populates_trace_and_step_usage() {
+    let rows = vec![
+        json!({"schema":1,"type":"meta","session_id":"spans","cwd":"/w","model":"m","created_at":"2027-01-01T00:00:00Z"}),
+        json!({"type":"message","timestamp":"2027-01-01T00:00:00Z","message":{"role":"user","content":"go"}}),
+        json!({"type":"message","timestamp":"2027-01-01T00:00:01Z","message":{"role":"assistant","content":"","tool_calls":[{"id":"r1","name":"read","arguments":"{\"path\":\"a.rs\"}"}]}}),
+        json!({"type":"message","timestamp":"2027-01-01T00:00:02Z","message":{"role":"tool","tool_call_id":"r1","tool_name":"read","content":"1: ok","is_error":false}}),
+        json!({"type":"message","timestamp":"2027-01-01T00:00:05Z","message":{"role":"assistant","content":"done"}}),
+        json!({
+            "type":"run",
+            "model":"m",
+            "provider":"p",
+            "status":"completed",
+            "timestamp":"2027-01-01T00:00:06Z",
+            "telemetry":{
+                "parent_requests":2,
+                "parent_input_tokens":3000,
+                "parent_output_tokens":300,
+                "parent_cached_tokens":2400,
+                "request_spans":[
+                    {"actor":"root","is_subagent":false,"succeeded":true,"duration_ms":1200,"input_tokens":1000,"cached_tokens":800,"output_tokens":100,"retries":0},
+                    {"actor":"worker-1","is_subagent":true,"succeeded":true,"duration_ms":9000,"input_tokens":5000,"cached_tokens":0,"output_tokens":500,"retries":2},
+                    {"actor":"root","is_subagent":false,"succeeded":true,"duration_ms":2400,"input_tokens":2000,"cached_tokens":1600,"output_tokens":200,"retries":1}
+                ]
+            }
+        }),
+        state("t1", "completed", 1),
+    ];
+    let d = fixture(rows);
+    let raw = run(d.path(), &["audit"], true);
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    let trace = &report["overview"]["sessions"][0]["trace"];
+    assert_eq!(trace["main"], 2);
+    assert_eq!(trace["reported"], 2);
+    assert_eq!(trace["reported_input"], 3000);
+    assert_eq!(trace["cached"], 2400);
+    assert_eq!(trace["retries"], 1);
+    assert_eq!(trace["p95_ms"], 2400);
+    let steps = report["analysis"][0]["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["usage"]["elapsed_ms"], 1200);
+    assert_eq!(steps[1]["usage"]["elapsed_ms"], 2400);
+    assert_eq!(steps[1]["usage"]["retries"], 1);
+}

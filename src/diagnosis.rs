@@ -126,21 +126,59 @@ pub struct Trace {
 }
 impl Trace {
     pub fn collect(&mut self, v: &Value, id: usize) {
-        for r in v["cache_trace"]
+        let trace_entries = v["cache_trace"].as_array().filter(|a| !a.is_empty());
+        if let Some(entries) = trace_entries {
+            for r in entries.iter().filter(|r| r["actor"] == "root") {
+                if r["changes"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|s| s == "summary"))
+                {
+                    self.summaries += 1;
+                    continue;
+                }
+                self.main += 1;
+                if let Some(ms) = r["elapsed_ms"].as_u64() {
+                    self.latency.push(ms)
+                }
+                if let Some(n) = r["retries"].as_u64().filter(|n| *n > 0) {
+                    self.retries = self.retries.saturating_add(n);
+                    if self.retry_refs.len() < 10 && self.retry_refs.last() != Some(&id) {
+                        self.retry_refs.push(id)
+                    }
+                }
+                if let (Some(prev), Some(common), Some(changes)) = (
+                    r["previous_messages"].as_u64(),
+                    r["common_messages"].as_u64(),
+                    r["changes"].as_array(),
+                ) {
+                    if prev == common && changes.is_empty() {
+                        self.stable_prefix += 1
+                    } else {
+                        self.changed_prefix += 1
+                    }
+                }
+                if let (Some(i), Some(c)) = (r["input"].as_u64(), r["cached"].as_u64()) {
+                    if c > i {
+                        self.invalid += 1;
+                        continue;
+                    }
+                    self.reported += 1;
+                    self.reported_input = self.reported_input.saturating_add(i);
+                    self.cached = self.cached.saturating_add(c);
+                }
+            }
+            return;
+        }
+        // Fallback for current gap-harness telemetry schema that emits `request_spans`
+        // instead of legacy `cache_trace`.
+        for r in v["request_spans"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|r| r["actor"] == "root")
+            .filter(|r| r["actor"] == "root" && r["is_subagent"] != true)
         {
-            if r["changes"]
-                .as_array()
-                .is_some_and(|c| c.iter().any(|s| s == "summary"))
-            {
-                self.summaries += 1;
-                continue;
-            }
             self.main += 1;
-            if let Some(ms) = r["elapsed_ms"].as_u64() {
+            if let Some(ms) = r["duration_ms"].as_u64() {
                 self.latency.push(ms)
             }
             if let Some(n) = r["retries"].as_u64().filter(|n| *n > 0) {
@@ -149,18 +187,7 @@ impl Trace {
                     self.retry_refs.push(id)
                 }
             }
-            if let (Some(prev), Some(common), Some(changes)) = (
-                r["previous_messages"].as_u64(),
-                r["common_messages"].as_u64(),
-                r["changes"].as_array(),
-            ) {
-                if prev == common && changes.is_empty() {
-                    self.stable_prefix += 1
-                } else {
-                    self.changed_prefix += 1
-                }
-            }
-            if let (Some(i), Some(c)) = (r["input"].as_u64(), r["cached"].as_u64()) {
+            if let (Some(i), Some(c)) = (r["input_tokens"].as_u64(), r["cached_tokens"].as_u64()) {
                 if c > i {
                     self.invalid += 1;
                     continue;

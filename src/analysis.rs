@@ -140,27 +140,41 @@ fn check_budget(old: Option<&Value>, new: &Value) -> Vec<&'static str> {
 
 // Link usage only when the entire completed run has an unambiguous positional match.
 fn attach_usage(steps: &mut [Value], v: &Value) {
-    let trace = v["cache_trace"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| {
-            r["actor"] == "root"
-                && !r["changes"]
-                    .as_array()
-                    .is_some_and(|c| c.iter().any(|x| x == "summary"))
-        })
-        .collect::<Vec<_>>();
-    if trace.len() != steps.len()
-        || trace.iter().any(|r| r["success"] != true)
-        || v["parent_requests"]
-            .as_u64()
-            .is_some_and(|n| n != steps.len() as u64)
+    if v["parent_requests"]
+        .as_u64()
+        .is_some_and(|n| n != steps.len() as u64)
     {
         return;
     }
-    for (step, r) in steps.iter_mut().zip(trace) {
-        step["usage"] = json!({"input":r["input"].as_u64(),"output":r["output"].as_u64(),"elapsed_ms":r["elapsed_ms"].as_u64(),"retries":r["retries"].as_u64()});
+    if let Some(entries) = v["cache_trace"].as_array().filter(|a| !a.is_empty()) {
+        let trace = entries
+            .iter()
+            .filter(|r| {
+                r["actor"] == "root"
+                    && !r["changes"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().any(|x| x == "summary"))
+            })
+            .collect::<Vec<_>>();
+        if trace.len() != steps.len() || trace.iter().any(|r| r["success"] != true) {
+            return;
+        }
+        for (step, r) in steps.iter_mut().zip(trace) {
+            step["usage"] = json!({"input":r["input"].as_u64(),"output":r["output"].as_u64(),"elapsed_ms":r["elapsed_ms"].as_u64(),"retries":r["retries"].as_u64()});
+        }
+        return;
+    }
+    let spans = v["request_spans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["actor"] == "root" && r["is_subagent"] != true)
+        .collect::<Vec<_>>();
+    if spans.len() != steps.len() || spans.iter().any(|r| r["succeeded"] != true) {
+        return;
+    }
+    for (step, r) in steps.iter_mut().zip(spans) {
+        step["usage"] = json!({"input":r["input_tokens"].as_u64(),"output":r["output_tokens"].as_u64(),"elapsed_ms":r["duration_ms"].as_u64(),"retries":r["retries"].as_u64()});
     }
 }
 
